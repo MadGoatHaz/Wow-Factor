@@ -39,7 +39,7 @@ SCANLINE_RULE = "▓▒░" * 20
 
 # R-03 (audit C4): invalid-file counting goes through the typed ResultIndex
 # contract in core.results — no inline json scan, no hand-rolled schema check.
-from core.results import get_index
+from core.results import get_index, schema_version_label
 
 from .base_screen import BaseScreen
 from .confirmation import ConfirmModal
@@ -135,8 +135,23 @@ class MainMenuScreen(BaseScreen):
             hint.add_class("visible")
             return
         last = counts.last_timestamp or "—"
+        # CLOSE-OUT §3.3: the scale belongs in the front-door strip. Stating
+        # "4056 runs" with no qualifier is the exact wording that lets a user
+        # believe their hardware changed speed, because R-17 makes the two
+        # scales 1.08x-6x apart for identical hardware.
+        scales = getattr(counts, "scales", None) or {}
+        if len(scales) > 1:
+            scale_text = " · ".join(
+                f"{count} {schema_version_label(version)}"
+                for version, count in scales.items()
+            )
+        elif scales:
+            version = next(iter(scales))
+            scale_text = f"{scales[version]} {schema_version_label(version)}"
+        else:
+            scale_text = f"{counts.valid} runs"
         strip.update(
-            f"{counts.valid} runs · {counts.unique_cpus} CPUs · "
+            f"{scale_text} · {counts.unique_cpus} CPUs · "
             f"{counts.unique_platforms} platforms · last run {last}"
         )
 

@@ -56,8 +56,10 @@ from core.results import (
     best_per_cpu,
     filter_results,
     get_index,
+    is_plausible,
     load_results,
     schema_version_label,
+    split_plausible,
 )
 
 from ui.layout_utils import LayoutOptimizer
@@ -203,6 +205,11 @@ class ScoresScreen(BaseScreen):
         self._all_results = results
         self._counts = counts
         status = self.query_one("#status_display", Static)
+        # CLOSE-OUT F-5: clear the content, not just the visibility. The widget
+        # was hidden with display=False while still holding "SCANNING RESULTS…",
+        # so ANY future re-show without an explicit update would paint a lie —
+        # a permanent "scanning" banner over already-loaded data.
+        status.update("")
         status.display = False
 
         note = self.query_one("#data_note", Static)
@@ -243,6 +250,22 @@ class ScoresScreen(BaseScreen):
             self._filtered = []
             self._render_table()
             return
+
+        # CLOSE-OUT §3.5: disclose impossible scores WHERE they are shown. The
+        # top of the leaderboard is exactly where the user forms an opinion
+        # about their hardware, so the count and the worst example belong here.
+        _, suspect = split_plausible(results)
+        if suspect:
+            worst = max(suspect, key=lambda r: r.ops_per_second)
+            version_note.update(
+                f"⚠ {len(suspect)} result(s) are physically implausible and are "
+                f"marked SUSPECT in the table — e.g. "
+                f"{format_large_number(worst.ops_per_second)} ops/sec over "
+                f"{worst.duration_seconds:.4f}s (window {worst.timestamp}). "
+                "They are flagged, not deleted or re-scored: your stored history "
+                "is untouched. Do not compare against them."
+            )
+            version_note.add_class("visible")
 
         self.query_one("#run_benchmark_button", Button).display = False
         self.current_page = 1
@@ -383,10 +406,18 @@ class ScoresScreen(BaseScreen):
             # the medal never implies a cross-scale position.
             rank_hex = theme_token(self.app, f"color-rank-{rank}")
             rank_label = f"[{rank_hex}]{RANK_LABELS[rank]}[/{rank_hex}]"
+        # CLOSE-OUT §3.5: MARK, never mutate. A physically impossible record
+        # (5 in the shipped corpus claim 20-68 BILLION ops/sec over a 0.0000 s
+        # window) still ranks where it ranks — hiding or re-scoring it would
+        # rewrite the user's history — but the row now SAYS it is suspect
+        # instead of presenting "68040.93M" as the user's best.
+        cpu_label = result.cpu_model or "Unknown"
+        if not is_plausible(result):
+            cpu_label = f"⚠ {cpu_label} [SUSPECT]"
         return [
             rank_label,
             f"v{result.schema_version}",  # R-18: per-row scale indicator
-            result.cpu_model or "Unknown",
+            cpu_label,
             result.platform or "Unknown",
             str(result.num_threads),
             format_large_number(result.ops_per_second),

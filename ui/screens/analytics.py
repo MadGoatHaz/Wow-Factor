@@ -42,8 +42,9 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Mapping
 from datetime import datetime
-from typing import Dict, List
+from typing import Any, Dict, List
 
 from textual import on
 from textual.app import ComposeResult
@@ -128,6 +129,22 @@ def _safe_css_id(name: str) -> str:
     if sanitized and sanitized[0].isdigit():
         sanitized = "_" + sanitized
     return sanitized or "unnamed"
+
+
+def _require_stat_group(stats: Dict[str, Any], group: str) -> Dict[str, Any]:
+    """Fetch a sub-stat group, raising ``KeyError`` if the contract changed.
+
+    CLOSE-OUT F-3. ``AnalyticsEngine.get_stats_per_cpu_model()`` returns a bare
+    ``Dict[str, Dict]`` — there is no typed model between the engine and this
+    screen. The old read (``stats.get("ops_per_second", {})`` followed by
+    ``ops.get("mean", 0)``) meant ONE renamed key silently produced a table of
+    zeros: measured-looking data that was never measured. Raising instead makes
+    the rename visible at the point it happens.
+    """
+    value = stats.get(group)
+    if not isinstance(value, Mapping):
+        raise KeyError(group)
+    return dict(value)
 
 
 def _unique_cpu_slugs(cpu_models: List[str]) -> Dict[str, str]:
@@ -504,8 +521,23 @@ class InsightsScreen(BaseScreen):
         for version in versions_present:
             cpu_stats = engine.get_stats_per_cpu_model(schema_version=version)
             for cpu_model, stats in cpu_stats.items():
-                ops = stats.get("ops_per_second", {})
-                durations = stats.get("duration_seconds", {})
+                try:
+                    ops = _require_stat_group(stats, "ops_per_second")
+                    durations = _require_stat_group(stats, "duration_seconds")
+                except KeyError as exc:
+                    # CLOSE-OUT F-3: fail LOUDLY, never silently. The engine's
+                    # per-CPU stats are a bare ``Dict[str, Dict]`` with no typed
+                    # model, so a single key rename here used to fall through
+                    # ``.get(..., 0)`` and paint a table of ZEROS that looked
+                    # like measured data. An unrenderable row is now an error
+                    # row naming the missing key, not a fabricated number.
+                    table.add_row(
+                        cpu_model,
+                        schema_version_label(version),
+                        "—", "—", "—", "—", "—", "—",
+                        f"✘ engine contract changed: missing {exc}",
+                    )
+                    continue
                 table.add_row(
                     cpu_model,
                     schema_version_label(version),

@@ -60,9 +60,10 @@ scales apart instead of mixing them silently.
 from __future__ import annotations
 
 import json
+import math
 import os
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Iterable, Mapping
 
@@ -364,6 +365,101 @@ def group_by_version(
     return {version: groups[version] for version in sorted(groups, reverse=True)}
 
 
+# ---------------------------------------------------------------------------
+# plausibility (CLOSE-OUT §3.5) — MARK, NEVER MUTATE
+# ---------------------------------------------------------------------------
+# The corpus holds five records claiming 20-68 BILLION ops/sec with a measured
+# window of 0.0-0.0001 s (commit fb5c0dd, 2026-07-12, "replace multiprocessing
+# with threading"). They are physically impossible and they occupy the top two
+# rows of the user's leaderboard, because ``is_valid_result`` is a pure PRESENCE
+# check and performs no plausibility test.
+#
+# R-17 explicitly evaluated tightening that gate and rejected it: the gate
+# dropping legacy records would silently delete the user's history. That
+# reasoning is still correct, so this module adds a SEPARATE, READ-ONLY
+# classifier instead of touching validation or scoring. Nothing here changes a
+# stored score, a ranking input, or a file on disk.
+#
+# The point is disclosure: the user sees a "68040.93M" headline and is told it
+# is suspect, rather than being shown a fabricated best and told nothing.
+
+#: Ops/sec above which no shipped x86/ARM workload has ever measured. The
+#: corpus's own plausible ceiling is ~3.2M (QA live runs on the same machine
+#: gave 1.57M-3.17M); the smallest impossible record is 20.25 BILLION — a
+#: 6,300x gap. The threshold sits in that gap, so it is insensitive to its
+#: exact value: anything from 1e8 to 1e10 separates the two populations.
+IMPLAUSIBLE_OPS_PER_SECOND: float = 1.0e9
+
+#: A measured window shorter than this cannot have contained the counted work.
+#: The R-17 collector records the longest worker window; real runs are >= 0.1 s.
+IMPLAUSIBLE_DURATION_SECONDS: float = 1.0e-3
+
+
+def is_plausible(result: BenchmarkResult) -> bool:
+    """True iff ``result`` could plausibly have been measured.
+
+    Read-only and side-effect free. Two independent tests, either of which
+    marks a record suspect:
+
+    * an absurd throughput (``> IMPLAUSIBLE_OPS_PER_SECOND``); or
+    * a self-inconsistent measurement — ``total_operations`` counted over a
+      measured window too short to contain it, i.e. the implied window
+      (``ops / ops_per_second``) contradicts the recorded one.
+
+    Returns ``True`` for everything it cannot disprove. This is deliberately
+    permissive: a false "suspect" would accuse a genuine result, which is
+    worse than the status quo.
+    """
+    ops = result.ops_per_second
+    if not math.isfinite(ops):
+        return False
+    if ops < 0:
+        return False
+    if ops > IMPLAUSIBLE_OPS_PER_SECOND:
+        return False
+    # A non-zero score over a collapsed window is the fb5c0dd signature.
+    if ops > 0 and 0.0 <= result.duration_seconds < IMPLAUSIBLE_DURATION_SECONDS:
+        return False
+    return True
+
+
+def implausibility_reason(result: BenchmarkResult) -> str | None:
+    """Why ``result`` is suspect, or ``None`` if it is plausible.
+
+    The reason NAMES the evidence (a 68-billion rate, a 0.0000 s window) so the
+    disclosure can be specific rather than a bare "invalid".
+    """
+    if is_plausible(result):
+        return None
+    ops = result.ops_per_second
+    if not math.isfinite(ops) or ops < 0:
+        return "non-finite or negative score"
+    if ops > IMPLAUSIBLE_OPS_PER_SECOND:
+        return (
+            f"physically impossible rate ({ops:,.0f} ops/sec); "
+            f"measured window was {result.duration_seconds:.4f}s"
+        )
+    return (
+        f"collapsed measured window ({result.duration_seconds:.4f}s) "
+        f"cannot contain {result.total_operations:,} operations"
+    )
+
+
+def split_plausible(
+    results: Iterable[BenchmarkResult],
+) -> tuple[list[BenchmarkResult], list[BenchmarkResult]]:
+    """``(plausible, suspect)`` — partition WITHOUT reordering or dropping.
+
+    Order within each half is preserved, so a caller can show the suspect rows
+    separately (flagged) instead of silently hiding them.
+    """
+    plausible: list[BenchmarkResult] = []
+    suspect: list[BenchmarkResult] = []
+    for result in results:
+        (plausible if is_plausible(result) else suspect).append(result)
+    return plausible, suspect
+
+
 def best_per_cpu(results: Iterable[BenchmarkResult]) -> list[BenchmarkResult]:
     """One row per (CPU, schema version): the best run of each scale.
 
@@ -435,6 +531,12 @@ class ResultCounts:
     unique_cpus: int
     unique_platforms: int
     last_timestamp: str | None
+    #: CLOSE-OUT §3.3: how many results sit on each score scale, keyed by
+    #: ``schema_version``. The main menu was the one place that stated a
+    #: corpus size ("4056 runs") with no scale qualifier, so a user could not
+    #: tell whether their number was on the legacy or the corrected scale.
+    #: Defaults to empty so any existing positional construction still works.
+    scales: Mapping[int, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -545,6 +647,11 @@ class ResultIndex:
             invalid = self._invalid
             corrupt = self._corrupt
         newest = max(results, key=lambda r: r.when, default=None)
+        scale_counts: dict[int, int] = {}
+        for result in results:
+            scale_counts[result.schema_version] = (
+                scale_counts.get(result.schema_version, 0) + 1
+            )
         return ResultCounts(
             valid=len(results),
             invalid=invalid,
@@ -552,6 +659,7 @@ class ResultIndex:
             unique_cpus=len(unique_cpu_models(results)),
             unique_platforms=len(unique_platforms(results)),
             last_timestamp=newest.timestamp if newest else None,
+            scales=dict(sorted(scale_counts.items())),
         )
 
 

@@ -18,6 +18,14 @@ LOG_FILE = os.path.join(LOG_DIR, "wowfactor.log")
 # pin let pip install a version the app then warned about on every launch.
 # requirements.txt / pyproject.toml carry the same pin (single contract).
 REQUIRED_PACKAGES = [
+# CLOSE-OUT F-7: `rich` was declared NOWHERE and arrived only transitively
+# via textual (14.3.3 in the 3.14 venv, 15.0.0 in the 3.12 build). Rich drives
+# all markup rendering, so R-18's `[neon-green-rank]`-style behaviour is
+# rich-dependent; an undeclared dependency is an unpinned one. The floor is
+# textual 8.2.8's OWN declared requirement (rich>=14.2.0) and the ceiling
+# matches this project's existing major-pin style (textual>=8.0,<9.0). Both
+# 14.3.3 and 15.0.0 are verified working, so the range admits neither regression.
+    "rich>=14.2,<16",
     "textual>=8.0,<9.0",
     "psutil>=5.9.0",
     "py-cpuinfo>=9.0.0",

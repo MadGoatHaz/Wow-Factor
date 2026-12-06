@@ -54,7 +54,8 @@ from textual.widgets import (
 )
 
 from core.benchmark import execute_single_benchmark_run, format_large_number
-from core.results import parse_result
+from core.capabilities import capability_summary
+from core.results import parse_result, schema_version_label
 from core.validation import Validation
 
 from ui.messages import (
@@ -151,6 +152,16 @@ class BenchmarkScreen(BaseScreen):
 
             yield Static("Ready to start.", id="run_status")
             yield Static("", id="run_counter_display")
+            # CLOSE-OUT §3.2: the honesty gap was closed on paper but
+            # under-surfaced in practice — the capability sentence lived in
+            # exactly ONE place (Settings → DATA), which a user who never opens
+            # Settings would never read. The Run screen is where the user
+            # decides what a score MEANS, so the same derived sentence is
+            # repeated here. It is not a second hand-written string: both call
+            # capability_summary(), which is built from the module constants,
+            # so the two cannot drift apart.
+            yield Static(capability_summary(), id="workload_note",
+                         classes="form-label")
             yield ProgressBar(id="benchmark_progress", show_eta=True)
             yield Static("", id="cooldown_display")
 
@@ -577,6 +588,15 @@ class BenchmarkScreen(BaseScreen):
             f"Duration: {result.duration_seconds:.2f}s · Threads: {result.num_threads}\n"
             f"CPU: {result.cpu_model} @ {result.frequency}\n"
             f"Platform: {result.platform}\n"
+            # CLOSE-OUT §3.3: name the scale AT THE MOMENT OF MAXIMUM CONFUSION.
+            # This is the panel the user reads immediately after watching a run
+            # produce a number, with their old best one screen away. R-17 makes
+            # v2 score 1.08x-6x higher for identical hardware, so an unlabelled
+            # "1.57M" next to a remembered "~61M" reads as the machine getting
+            # SLOWER — or, on a v1 outlier, impossibly faster. The label is the
+            # cheapest possible fix and it changes no scoring.
+            f"Score scale: {schema_version_label(result.schema_version)}"
+            f" — not comparable across v1/v2 (see Scores)\n"
             f"Results file: {result.file_path}"
         )
         summary.display = True
