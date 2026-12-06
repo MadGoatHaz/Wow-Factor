@@ -159,6 +159,16 @@ class CompareCPUScreen(BaseScreen):
         except Exception as exc:  # surfaced, never swallowed
             self.app.call_from_thread(self._render_load_error, str(exc))
             return
+        # FIX-D09: warm the ANALYTICS aggregator cache on this worker thread.
+        # ``action_compare`` builds an ``AnalyticsEngine`` SYNCHRONOUSLY on the
+        # UI thread (no worker at all), and the engine reads
+        # ``core.benchmark._cache["_get_all_valid_scores"]`` — a cache this
+        # screen never warmed. Measured pre-fix: a first Compare click ran TWO
+        # 70 ms corpus scans on MainThread, 121.9 ms of blocked UI
+        # (work/scratch/concurrency/probe_d09_d21.log P10).
+        from core.benchmark import warm_score_cache
+
+        warm_score_cache()
         self.app.call_from_thread(self._render_cpus, results)
 
     def _render_load_error(self, message: str) -> None:

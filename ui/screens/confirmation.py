@@ -19,7 +19,7 @@ Scores" used to delete nothing) and reports the real count.
 from __future__ import annotations
 
 from functools import partial
-from typing import Optional
+from typing import Callable, Optional
 
 from textual import on
 from textual.app import ComposeResult
@@ -166,6 +166,7 @@ class ConfirmModal(ModalScreen[bool]):
         action: str = "QUIT",
         count: Optional[int] = None,
         target: Optional[str] = None,
+        on_confirm: Optional[Callable[[], None]] = None,
     ) -> None:
         super().__init__()
         self._title = title
@@ -174,6 +175,12 @@ class ConfirmModal(ModalScreen[bool]):
         self._action = action
         self._count = count
         self._target = target
+        # FIX-D08: a host-supplied hook that runs BEFORE ``app.exit()`` for the
+        # quit actions. The QUIT_MIDRUN body promises the run is terminated and
+        # nothing partial is saved; that promise is only true if the HOST can
+        # stop its own work, and a modal cannot reach a screen's private state.
+        # ``BenchmarkScreen`` passes ``_halt_run_for_exit`` here.
+        self._on_confirm = on_confirm
 
     def compose(self) -> ComposeResult:
         with Container(id="confirm-dialog"):
@@ -224,10 +231,28 @@ class ConfirmModal(ModalScreen[bool]):
         elif self._action == "DELETE_PROFILE":
             ran = self._delete_profile()
         elif self._action in ("QUIT_MIDRUN", "QUIT"):
-            # Honest wording contract (plan §3.3): the app exits. R-10 landed
-            # the cooperative stop event, so a mid-run exit terminates the
-            # workload; partial results are never saved (execute_single_
-            # benchmark_run skips the save when the stop event is set).
+            # Honest wording contract (plan §3.3): the app exits.
+            #
+            # FIX-D08: this branch used to rely on a claim, not a mechanism.
+            # Its comment said "R-10 landed the cooperative stop event, so a
+            # mid-run exit terminates the workload; partial results are never
+            # saved" — but NOTHING set that event. The modal had no reference to
+            # the running screen, so confirming "Exit Now" called ``app.exit()``
+            # with ``_stop_event`` unset. Measured (work/scratch/concurrency/
+            # probe_before.log P3): the event stayed False after confirm, the
+            # workload kept running, and a result record was written to the
+            # corpus anyway — the modal's own "partial results will NOT be
+            # saved" was false.
+            #
+            # The host now supplies ``on_confirm``, invoked BEFORE the exit so
+            # the workload's skip-save branch is reachable. Truncation itself is
+            # already moot: 2eb6189's ``atomic_open`` writes via temp+rename and
+            # removes the temp on failure, so a daemon thread dying mid-
+            # ``json.dump`` can no longer leave a half-written corpus file
+            # (verified: a mid-dump crash left ZERO files — P4). What remained,
+            # and what this fixes, is the record being saved AT ALL.
+            if self._on_confirm is not None:
+                self._on_confirm()
             self.app.exit()
         else:
             raise ValueError(f"Unknown ConfirmModal action: {self._action!r}")

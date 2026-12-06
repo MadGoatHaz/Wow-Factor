@@ -279,6 +279,17 @@ class InsightsScreen(BaseScreen):
             logger.error("Error loading insights data: %s", exc)
             self.app.call_from_thread(self._render_error, str(exc))
             return
+        # FIX-D09: warm the ANALYTICS aggregator cache HERE, on the worker
+        # thread. ``load_results()`` above only warms ``core.results.ResultIndex``
+        # — a different cache. The engine calls below run inside
+        # ``call_from_thread`` (i.e. on the UI thread) and read
+        # ``core.benchmark._cache["_get_all_valid_scores"]``, so without this
+        # warm-up the first Insights open paid for a full corpus walk on the UI
+        # thread. Measured pre-fix: one 68-70 ms ``scan_results`` on MainThread
+        # (work/scratch/concurrency/probe_d09_d21.log P9).
+        from core.benchmark import warm_score_cache
+
+        warm_score_cache()
         self.app.call_from_thread(self._render_loaded, results)
 
     def _render_loaded(self, results: List[BenchmarkResult]) -> None:

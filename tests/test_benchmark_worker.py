@@ -50,13 +50,20 @@ class TestBenchmarkWorkload:
         assert queued_total > 0
 
     def test_workload_terminates_on_stop_event(self, mock_queue):
-        """Equivalent of test_worker_terminates_on_stop_event: _monitor_cpu_freq respects stop_event."""
+        """FIX-D21: ``_cpu_workload`` honours the cooperative stop event.
+
+        This test used to exercise ``_monitor_cpu_freq`` — a function that was
+        100% dead code (its ``freq_queue`` was never drained by
+        ``execute_single_benchmark_run``) and is now DELETED. The stop-event
+        contract it was standing in for belongs to the WORKLOAD, so that is what
+        it pins now.
+        """
         stop_event = threading.Event()
-        freq_queue = queue.Queue()
         stop_event.set()  # Pre-set to stop immediately
-        bm._monitor_cpu_freq(stop_event, freq_queue)
-        assert not freq_queue.empty()
-        assert freq_queue.get() == 0.0
+        ops = bm._cpu_workload(
+            duration=0.5, warmup_time=0.5, queue=mock_queue, stop_event=stop_event
+        )
+        assert ops == 0, "a pre-set stop event must end the workload at once"
 
     def test_workload_handles_empty_queue(self, mock_queue):
         """Equivalent of test_worker_handles_empty_queue: _cpu_workload works with empty input queue."""
@@ -177,30 +184,41 @@ class TestCPUInfo:
                     model, freq, platform_name = bm.get_cpu_info()
                     assert "Intel Core i7-10700K" in model
 
-    def test_monitor_cpu_freq_updates_queue(self):
-        """Equivalent of TestCPUMonitoring.test_monitor_cpu_freq_updates_queue: freq monitoring populates queue."""
-        stop_event = threading.Event()
-        freq_queue = queue.Queue()
-        call_count = [0]
+    def test_no_frequency_monitor_thread_is_spawned_during_a_run(self, tmp_path):
+        """FIX-D21: the CPU-frequency monitor is DELETED, not merely unused.
 
-        def fake_cpu_freq(*args, **kwargs):
-            call_count[0] += 1
-            if call_count[0] >= 2:
-                stop_event.set()
-            return [Mock(current=3500.0)]
+        It used to be this test's subject (``test_monitor_cpu_freq_updates_
+        queue``): a thread polling ``psutil.cpu_freq(percpu=True)`` every 10 ms
+        whose result was pushed into a queue that NOTHING ever drained. The
+        recorded ``processor_frequency`` came from ``get_cpu_info()`` inside
+        ``save_benchmark_results`` — a post-run snapshot. A run now spawns only
+        its workload threads.
+        """
+        spawned: list[str] = []
+        real_thread = threading.Thread
 
-        mock_psutil = Mock()
-        mock_psutil.cpu_freq = fake_cpu_freq
+        class SpyThread(real_thread):
+            def start(self):
+                target = getattr(self, "_target", None)
+                spawned.append(
+                    getattr(target, "__name__", "") or str(target)
+                )
+                return super().start()
 
-        with patch.dict(sys.modules, {'psutil': mock_psutil}):
-            with patch.object(bm, 'time') as mock_time:
-                mock_time.sleep = lambda *a, **k: None
-                mock_time.time = lambda: 0.0
-                bm._monitor_cpu_freq(stop_event, freq_queue)
+        target = tmp_path / "corpus"
+        target.mkdir()
+        with patch.object(bm, "BENCHMARK_DIR", str(target)):
+            with patch.object(bm, "WARMUP_DURATION", 0.2):
+                with patch.object(threading, "Thread", SpyThread):
+                    bm.execute_single_benchmark_run(
+                        duration=0.2, num_threads=2
+                    )
 
-        assert not freq_queue.empty()
-        result = freq_queue.get()
-        assert result > 0
+        assert spawned, "the run must still start its workload threads"
+        assert all("workload" in name for name in spawned), (
+            f"a non-workload thread was spawned during the run: {spawned}"
+        )
+        assert not hasattr(bm, "_monitor_cpu_freq")
 
     # --- Original passing tests preserved ---
 
@@ -209,12 +227,22 @@ class TestCPUInfo:
         assert result == "Intel Core i7-10700K CPU"
 
     def test_monitor_cpu_freq_loop_termination(self):
+        """FIX-D21: the deleted monitor left no queue contract behind.
+
+        This test used to assert ``_monitor_cpu_freq`` pushed ``0.0`` into its
+        queue on an immediate stop. The function and its queue are gone, so the
+        honest assertion is that a stopped run neither saves nor hangs.
+        """
         stop_event = threading.Event()
-        freq_queue = queue.Queue()
         stop_event.set()
-        bm._monitor_cpu_freq(stop_event, freq_queue)
-        assert not freq_queue.empty()
-        assert freq_queue.get() == 0.0
+        target = __import__("pathlib").Path("/tmp/kilo/test_worker_stop")
+        target.mkdir(parents=True, exist_ok=True)
+        with patch.object(bm, "BENCHMARK_DIR", str(target)):
+            with patch.object(bm, "WARMUP_DURATION", 0.2):
+                result = bm.execute_single_benchmark_run(
+                    duration=0.2, num_threads=1, stop_event=stop_event
+                )
+        assert result.get("interrupted") is True
 
     def test_format_large_number_small(self):
         assert bm.format_large_number(1234.56) == "1.23K"

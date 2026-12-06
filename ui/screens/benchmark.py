@@ -776,6 +776,34 @@ class BenchmarkScreen(BaseScreen):
             return
         self.app.exit()
 
+    def action_help(self) -> None:
+        """FIX-D04 (HIGH): ``?`` is a mid-run EXIT PATH and is now guarded.
+
+        ``BaseScreen`` binds ``?`` -> ``help`` and defines ``action_help``
+        itself, and Textual MERGES ``BINDINGS`` across the MRO at runtime — so
+        ``?`` was live on this screen all along while this class guarded only
+        ``action_go_back``/``action_quit_app``. Pressing ``?`` mid-run pushed the
+        Help screen with the workload threads still live and ``_stop_event``
+        unset, and ``q`` from Help then exited the app with no confirmation at
+        all. The merged key set was enumerated at runtime
+        (work/scratch/concurrency/probe_before.log P1): ``?`` -> ``help`` was the
+        only inherited action that could leave the screen unguarded — ``b`` and
+        ``escape`` resolve to ``go_back`` and ``q`` to ``quit_app`` on THIS
+        class, and ``tab``/``shift+tab``/``ctrl+c`` only move focus or copy text.
+
+        Help is not a quit, so it does not get the QUIT_MIDRUN modal (that modal
+        promises the app EXITS). Mid-run it is refused with an honest reason:
+        the run is still going, and leaving the screen would strand it.
+        """
+        if self._run_active:
+            self.app.notify(
+                "A benchmark is running — Help is unavailable until it stops "
+                "or you confirm an exit.",
+                severity="warning",
+            )
+            return
+        self.navigation.navigate_to("help")
+
     def _confirm_midrun_quit(self) -> None:
         self.app.push_screen(
             ConfirmModal(
@@ -785,5 +813,30 @@ class BenchmarkScreen(BaseScreen):
                      "NOT be saved.",
                 confirm_label="Exit Now",
                 action="QUIT_MIDRUN",
+                # FIX-D08: the modal's own wording promises the run is
+                # terminated and nothing partial is saved. That promise was
+                # FALSE — see ConfirmModal._confirm. The screen supplies the
+                # callback that makes it true BEFORE the app exits.
+                on_confirm=self._halt_run_for_exit,
             )
         )
+
+    def _halt_run_for_exit(self) -> None:
+        """FIX-D08 (MEDIUM): stop the run before the app exits.
+
+        The QUIT_MIDRUN modal told the user "the run will be terminated and
+        partial results will NOT be saved", and ``ConfirmModal``'s comment
+        claimed the cooperative stop event did that. It did not: the modal had
+        no way to reach this screen's ``_stop_event``, so confirming "Exit Now"
+        called ``app.exit()`` and left the event UNSET. Verified at runtime
+        (work/scratch/concurrency/probe_before.log P3): after confirming,
+        ``_stop_event.is_set()`` was ``False``, the run was never terminated,
+        and a result file was written anyway — the exact "partial results will
+        NOT be saved" lie the modal told.
+
+        Setting the event first makes the promise true: ``_cpu_workload`` ends
+        within one op batch and ``execute_single_benchmark_run`` takes its
+        skip-save branch, so no record reaches the corpus.
+        """
+        if self._stop_event is not None:
+            self._stop_event.set()

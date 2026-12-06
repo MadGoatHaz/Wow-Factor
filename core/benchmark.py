@@ -48,7 +48,12 @@ logger = logging.getLogger(__name__)
 LOG_DIR = paths.log_dir()
 BENCHMARK_DIR = paths.corpus_dir()
 LOG_FILE = paths.log_file()
-WARMUP_DURATION = 5.0  # Seconds for warmup and frequency monitoring
+WARMUP_DURATION = 5.0  # Seconds of DISCARDED warmup before the measured phase
+
+#: Largest single ``stop_event.wait()`` slice used while waiting out the warmup
+#: (FIX-D23). Small enough that a stop lands within one slice of the request,
+#: large enough that a 5 s warmup costs ~100 wakeups rather than thousands.
+_WARMUP_POLL_SLICE = 0.05
 
 #: On-disk result schema version written by :func:`save_benchmark_results`.
 #:
@@ -245,26 +250,51 @@ def _cleanup_expired_cache() -> None:
             _cache.pop(k, None)
 
 
-def _monitor_cpu_freq(stop_event: threading.Event, freq_queue: queue.Queue[float]) -> None:
-    """
-    Monitors CPU frequency in a separate thread.
-    Puts the maximum seen frequency into the queue.
-    """
-    max_freq = 0.0
-    import psutil
-
-    while not stop_event.is_set():
-        try:
-            freqs = psutil.cpu_freq(percpu=True)
-            if freqs:
-                current_max = max(f.current for f in freqs)
-                if current_max > max_freq:
-                    max_freq = current_max
-        except Exception:
-            pass
-        time.sleep(0.01)
-
-    freq_queue.put(max_freq)
+# ---------------------------------------------------------------------------
+# FIX-D21 (MATH/MEASUREMENT) — the CPU-frequency monitor is DELETED.
+#
+# It was 100% DEAD CODE and its recorded value was a lie. Both halves were
+# verified at runtime before deleting (work/scratch/concurrency/probe_before.log
+# P6/P7, probe_d21_decision.py):
+#
+#   * DEAD: ``_monitor_cpu_freq`` polled ``psutil.cpu_freq(percpu=True)`` every
+#     10 ms and pushed the max into ``freq_queue`` — but
+#     ``execute_single_benchmark_run`` NEVER drained that queue, and ``stats``
+#     only ever held ``total_ops``. A spy on ``save_benchmark_results`` recorded
+#     ``stats_keys == ['total_ops']`` and ``'max_frequency' in stats == False``
+#     on a real run, so the ``if 'max_frequency' in stats`` override below never
+#     fired. The thread existed only to be joined and thrown away.
+#   * A LIE: the recorded ``processor_frequency`` came from ``get_cpu_info()``
+#     called INSIDE ``save_benchmark_results`` — traced on a real run,
+#     ``workload_end`` at +6.001 s and ``get_cpu_info`` at +6.031 s, i.e. AFTER
+#     the workload finished. A field named ``processor_frequency`` sitting next
+#     to ``ops_per_second`` implies the frequency of the RUN; it was an idle-ish
+#     post-run snapshot.
+#
+# WHY DRAINING INSTEAD OF DELETING WAS REJECTED (measured, not assumed —
+# work/scratch/concurrency/probe_d21_decision.py):
+#
+#   1. To make the field mean what it says, the monitor would have to sample
+#      during the MEASURED phase — today it only samples the 5 s WARMUP, a phase
+#      that R-17 established produces ZERO counted ops and is discarded.
+#      Draining the warmup-only queue would label a discarded phase's data as
+#      run data, which is the same dishonesty with a different phase number.
+#   2. Sampling the measured phase costs real score. One
+#      ``psutil.cpu_freq(percpu=True)`` call measured 1.127 ms median
+#      (1.822 ms max) — 11.3% of one core's wall time at a 10 ms cadence.
+#      Running that poller alongside the workload moved the median score by up
+#      to +2.99% / -2.67% across configurations. Requirement: this batch must
+#      not alter scores. A deterministic ~3% systematic shift is not noise.
+#   3. The signal is not worth the noise anyway. ``psutil.cpu_freq`` on this
+#      host returned 139 DISTINCT values between 3729 and 5025 MHz across 3 s
+#      of IDLE — a "max" of that is a turbo peak caught at an arbitrary instant,
+#      not a property of the machine.
+#
+# So the monitor is gone and nothing here claims to have measured a frequency.
+# ``system.processor_frequency`` remains what it always was for all three of its
+# fields (``platform``, ``processor_model``, ``processor_frequency``): a
+# description of the SYSTEM, read once after the run. See the call site in
+# ``save_benchmark_results``.
 
 
 def clean_cpu_model_name(model_name: str) -> str:
@@ -416,6 +446,40 @@ def _next_result_filename(target_dir: str, moment: datetime.datetime) -> str:
     return candidate
 
 
+def warm_score_cache() -> int:
+    """Populate the aggregator cache off the UI thread (FIX-D09).
+
+    Returns the number of records warmed.
+
+    WHY THIS EXISTS. The corpus is covered by TWO independent caches — this
+    module's ``_cache["_get_all_valid_scores"]`` and
+    ``core.results.ResultIndex`` — and the screen workers only ever warmed the
+    second (``load_results()`` -> ``ResultIndex.refresh()``). The analytics
+    engine reads the FIRST, through
+    ``AnalyticsEngine._load_scores`` -> ``_get_all_valid_scores``. Those engine
+    calls happen inside ``call_from_thread`` callbacks, i.e. ON THE UI THREAD, so
+    the first Insights open and the first Compare click each paid for a full
+    corpus walk there. Measured pre-fix
+    (work/scratch/concurrency/probe_d09_d21.log): a cold first Insights open
+    ran ONE 68-70 ms ``scan_results`` on ``MainThread``, and a first Compare
+    click ran TWO of them on ``MainThread`` (121.9 ms of blocked UI).
+
+    Calling this from a screen's worker — before it delivers to the UI thread —
+    moves that walk off the UI thread and leaves the engine's later read a cache
+    hit. It changes NO data and NO math: it is the same reader, the same
+    validity gates, the same records.
+
+    Best-effort by design. A failure here must never break a screen, because
+    the UI-thread read still works — it just pays for the walk again.
+    """
+    try:
+        scores = _get_all_valid_scores()
+    except Exception:  # noqa: BLE001 — a warm-up is never load-bearing
+        logger.debug("Score-cache warm-up failed", exc_info=True)
+        return 0
+    return len(scores)
+
+
 def save_benchmark_results(
     stats: Dict,
     duration: float,
@@ -503,9 +567,19 @@ def save_benchmark_results(
     else:
         ops_per_sec = ops / measured
 
-    if 'max_frequency' in stats:
-        cpu_freq = stats['max_frequency']
-
+    # FIX-D21: the ``if 'max_frequency' in stats`` override that used to sit
+    # here is DELETED. It was unreachable — no caller ever put ``max_frequency``
+    # in ``stats`` (the queue that was supposed to fill it was never drained,
+    # see the tombstone above ``clean_cpu_model_name``) — and keeping it implied
+    # a measured-frequency path that did not exist. ``cpu_freq`` below is the
+    # ONLY source: a post-run system reading.
+    #
+    # HONESTY NOTE (FIX-D21): ``get_cpu_info()`` is called ABOVE, inside this
+    # save, i.e. AFTER the workload has finished. ``processor_frequency`` is
+    # therefore a description of the SYSTEM at save time, NOT a measurement of
+    # the run. It is recorded beside ``ops_per_second`` and must not be read as
+    # "the frequency the benchmark ran at" — on a turbo-boosting CPU the value
+    # swings by hundreds of MHz between consecutive idle samples.
     result_data = {
         "schema_version": RESULT_SCHEMA_VERSION,
         "timestamp": timestamp,
@@ -779,17 +853,15 @@ def execute_single_benchmark_run(
     # datetime is still used for the human-readable timestamp field.
     run_start = time.monotonic()
     measured_phase = _MeasuredPhase()
-    stop_monitoring = threading.Event()
-    freq_queue = queue.Queue()
 
     logger.info("Starting benchmark: %ss measured (+%ss warmup), %d threads, infinite=%s",
                 duration, WARMUP_DURATION, num_threads, is_infinite)
 
-    # CPU frequency monitoring thread
-    monitor_thread = threading.Thread(
-        target=_monitor_cpu_freq, args=(stop_monitoring, freq_queue))
-    monitor_thread.daemon = True
-    monitor_thread.start()
+    # FIX-D21: the CPU-frequency monitor thread that used to start here is
+    # DELETED (dead code — see the tombstone above). Nothing polls
+    # ``psutil.cpu_freq`` during a run any more, so no thread is spawned, joined
+    # or leaked for it. This also removes the untimed ``monitor_thread.join()``
+    # hang risk (S-09) and the ``import psutil`` outside a try (S-08).
 
     work_queue = queue.Queue()
 
@@ -805,15 +877,35 @@ def execute_single_benchmark_run(
         threads.append(t)
         t.start()
 
-    # Wait for warmup
-    time.sleep(WARMUP_DURATION)
+    # FIX-D23 (CONCURRENCY): the warmup wait is now INTERRUPTIBLE. It used to
+    # be an unconditional ``time.sleep(WARMUP_DURATION)`` that never looked at
+    # ``stop_event``, so a stop requested during warmup was invisible to the
+    # caller for the whole 5 s: the workload threads exited early (they check the
+    # event between op batches) but the CALLER stayed blocked and could not reach
+    # the skip-save branch. Measured pre-fix (work/scratch/concurrency/
+    # probe_before.log P5): stop requested at +0.4 s,
+    # ``execute_single_benchmark_run`` returned at +5.011 s — a 4.612 s overshoot
+    # on a 5.0 s warmup, during which the UI sat on "Stopping…".
+    #
+    # ``Event.wait(timeout)`` returns as soon as the event is set, so the
+    # overshoot collapses to one poll slice. The full warmup still elapses when
+    # nobody stops: the loop re-waits the remaining time each pass.
+    warmup_end = time.monotonic() + WARMUP_DURATION
+    if stop_event is None:
+        # No cooperative channel at all — keep the original blocking sleep.
+        time.sleep(WARMUP_DURATION)
+    else:
+        while not stop_event.is_set():
+            remaining = warmup_end - time.monotonic()
+            if remaining <= 0:
+                break
+            # Slice the wait so a long warmup still honours a mid-slice stop,
+            # while keeping the syscall count low on a 5 s phase.
+            stop_event.wait(min(remaining, _WARMUP_POLL_SLICE))
 
     # R-17: the counted phase starts here. Fallback basis for the denominator
     # when no worker reported a window (mocked workload, thread-start failure).
     measure_start = time.monotonic()
-
-    stop_monitoring.set()
-    monitor_thread.join()
 
     total_ops = 0
 
