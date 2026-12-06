@@ -32,43 +32,87 @@ BENCHMARK_DIR = "benchmark_results"
 LOG_FILE = os.path.join(LOG_DIR, "wowfactor.log")
 WARMUP_DURATION = 5.0  # Seconds for warmup and frequency monitoring
 
+#: On-disk result schema version written by :func:`save_benchmark_results`.
+#:
+#: ``1`` (legacy — every file already in ``benchmark_results/``):
+#:     ``duration_seconds`` is the WHOLE run wall time INCLUDING the warmup
+#:     phase, and ``ops_per_second = total_operations / duration_seconds``.
+#:     The headline score is therefore diluted by
+#:     ``measured / (warmup + measured)`` — 0.167 at a 1 s request, 0.750 at
+#:     15 s, 0.923 at 60 s (MATH-01 / audit B-01).
+#: ``2`` (written from R-17 on):
+#:     ``duration_seconds`` is the MEASURED phase only (warmup excluded) and
+#:     ``ops_per_second = total_operations / duration_seconds`` is the true
+#:     throughput; ``wall_time_seconds`` and ``warmup_seconds`` record what v1
+#:     packed into the single ``duration_seconds`` field.
+#:
+#: A record with no ``schema_version`` key is v1. v1 and v2 scores are NOT
+#: comparable: for identical hardware a v2 score is
+#: ``(warmup + measured) / measured`` times higher. Legacy files are NEVER
+#: rewritten (the correction factor is not recoverable per file — see
+#: ``work/scratch/probe_math_r17.log`` P1/P5: 1113 of 4056 corpus files have
+#: ``duration_seconds < WARMUP_DURATION``, so they cannot all have been written
+#: by the warmup-inflating code path).
+RESULT_SCHEMA_VERSION = 2
+
 # Cache implementation
 _cache = OrderedDict()
 _CACHE_TTL = 300  # 5 minutes TTL
+# R-17 (audit B-03, REPRODUCED — not inferred): this module-level cache is
+# shared by the UI thread, the benchmark worker threads (via
+# ``save_benchmark_results``) and the analytics worker threads (via
+# ``_get_all_valid_scores``). Unlocked, a save-time invalidation mutating the
+# dict while another thread iterated it raised
+# ``RuntimeError: OrderedDict mutated during iteration`` — reproduced twice in
+# a 3 s stress (work/scratch/probe_math_r17_gil_cache.log C1). Every access
+# below now goes through this RLock. ``_cache`` itself stays a plain
+# OrderedDict so callers/tests that inspect or replace it keep working.
+#
+# RESIDUAL RACE (NOT fixed here, reported honestly): a lock makes each access
+# atomic, it does not order them. A slow reader that computes a value and then
+# stores it can still land AFTER a newer invalidation, keeping stale aggregator
+# data until the TTL expires. Closing that needs a generation counter or the
+# mtime-keyed ``core.results.ResultIndex`` (which the UI already uses); the
+# ``_cache`` path is now only reached by ``core.analytics_engine``.
+_CACHE_LOCK = threading.RLock()
 
 
 def _is_cache_valid(cache_key: str) -> bool:
     """Check if cached item is still valid (not expired)"""
-    if cache_key not in _cache:
-        return False
-    timestamp, _ = _cache[cache_key]
-    return time.time() - timestamp < _CACHE_TTL
+    with _CACHE_LOCK:
+        if cache_key not in _cache:
+            return False
+        timestamp, _ = _cache[cache_key]
+        return time.time() - timestamp < _CACHE_TTL
 
 
 def _get_from_cache(cache_key: str) -> Optional[object]:
     """Get item from cache if valid"""
-    if _is_cache_valid(cache_key):
-        logger.debug("Cache hit: %s", cache_key)
-        item = _cache.pop(cache_key)
-        _cache[cache_key] = item
-        return item[1]
-    else:
-        logger.debug("Cache miss: %s", cache_key)
-        _cache.pop(cache_key, None)
-        return None
+    with _CACHE_LOCK:
+        if _is_cache_valid(cache_key):
+            logger.debug("Cache hit: %s", cache_key)
+            item = _cache.pop(cache_key)
+            _cache[cache_key] = item
+            return item[1]
+        else:
+            logger.debug("Cache miss: %s", cache_key)
+            _cache.pop(cache_key, None)
+            return None
 
 
 def _set_in_cache(cache_key: str, value: object) -> None:
     """Set item in cache"""
-    _cache.pop(cache_key, None)
-    _cache[cache_key] = (time.time(), value)
-    if len(_cache) > 100:
-        _cache.popitem(last=False)
+    with _CACHE_LOCK:
+        _cache.pop(cache_key, None)
+        _cache[cache_key] = (time.time(), value)
+        if len(_cache) > 100:
+            _cache.popitem(last=False)
 
 
 def _invalidate_cache(cache_key: str) -> None:
     """Invalidate specific cache entry"""
-    _cache.pop(cache_key, None)
+    with _CACHE_LOCK:
+        _cache.pop(cache_key, None)
 
 
 def _invalidate_all_cache() -> None:
@@ -78,32 +122,47 @@ def _invalidate_all_cache() -> None:
         FutureWarning,
         stacklevel=2,
     )
-    _cache.clear()
+    with _CACHE_LOCK:
+        _cache.clear()
 
 
 def _invalidate_for_cpu(cpu_model: str) -> None:
     """Invalidate all cache entries that contain the given CPU model string,
-    plus the general aggregator caches that depend on all-score data."""
-    keys_to_remove = []
-    for k, (_ts, val) in _cache.items():
-        val_str = str(val)
-        if cpu_model in val_str:
-            keys_to_remove.append(k)
-    for k in keys_to_remove:
-        _cache.pop(k, None)
-    # Also clear aggregator caches that include results from all CPUs
-    for key in ("_get_all_valid_scores", "get_best_score_per_machine",
-                "get_unique_cpu_models"):
-        _cache.pop(key, None)
+    plus the general aggregator caches that depend on all-score data.
+
+    R-17 (audit B-03): an EMPTY model name used to substring-match every cached
+    value — ``"" in anything`` is ``True`` — so the first run whose
+    ``platform.processor()`` fallback returned ``""`` wiped the entire cache.
+    That fallback is reachable (``get_cpu_info`` falls back to it when
+    ``py-cpuinfo`` is missing, and the shipped corpus already contains files
+    with ``"processor_model": ""``). An empty name now invalidates only the
+    aggregator keys, which is the conservative choice for data that cannot be
+    attributed to a CPU.
+    """
+    needle = (cpu_model or "").strip()
+    with _CACHE_LOCK:
+        keys_to_remove = []
+        if needle:
+            for k, (_ts, val) in _cache.items():
+                val_str = str(val)
+                if needle in val_str:
+                    keys_to_remove.append(k)
+        for k in keys_to_remove:
+            _cache.pop(k, None)
+        # Also clear aggregator caches that include results from all CPUs
+        for key in ("_get_all_valid_scores", "get_best_score_per_machine",
+                    "get_unique_cpu_models"):
+            _cache.pop(key, None)
 
 
 def _cleanup_expired_cache() -> None:
     """Remove all cache entries whose TTL has expired."""
     now = time.time()
-    expired_keys = [k for k, (ts, _v) in _cache.items()
-                    if now - ts >= _CACHE_TTL]
-    for k in expired_keys:
-        _cache.pop(k, None)
+    with _CACHE_LOCK:
+        expired_keys = [k for k, (ts, _v) in _cache.items()
+                        if now - ts >= _CACHE_TTL]
+        for k in expired_keys:
+            _cache.pop(k, None)
 
 
 def _monitor_cpu_freq(stop_event: threading.Event, freq_queue: queue.Queue[float]) -> None:
@@ -226,24 +285,79 @@ def _get_all_valid_scores() -> List[Dict]:
     return scores
 
 
-def save_benchmark_results(stats: Dict, duration: float, num_threads: int = 1) -> Dict:
-    logger.info("Saving benchmark results: %.2f ops/s, %.1f s, %d threads",
-                stats.get('total_ops', 0) / duration if duration > 0 else 0,
-                duration, num_threads)
+def save_benchmark_results(
+    stats: Dict,
+    duration: float,
+    num_threads: int = 1,
+    *,
+    warmup_seconds: Optional[float] = None,
+    wall_time_seconds: Optional[float] = None,
+) -> Dict:
+    """Write one result record and return it.
+
+    Args:
+        stats: ``{'total_ops': <counted ops in the measured phase>}``.
+        duration: length of the MEASURED phase in seconds — the denominator of
+            ``ops_per_second``. This is NOT the whole run wall time; pass
+            ``wall_time_seconds`` for that (R-17 / MATH-01).
+        num_threads: worker threads used.
+        warmup_seconds: discarded warmup phase length, recorded for provenance.
+        wall_time_seconds: total run wall time including warmup. This is what
+            schema v1 stored in ``duration_seconds``.
+
+    Optional provenance keys are OMITTED (not written as ``null``) when not
+    supplied, so a caller that passes only the historical three arguments
+    produces a record ``core.results.parse_result`` still accepts.
+    """
+    ops = stats.get('total_ops', 0)
+    measured = duration if isinstance(duration, (int, float)) and not isinstance(duration, bool) else 0.0
+    logger.info("Saving benchmark results: %s ops/s, %.4f s measured, %d threads",
+                format_large_number(ops / measured) if measured > 0 else "0",
+                measured, num_threads)
     os.makedirs(BENCHMARK_DIR, exist_ok=True)
     timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     filename_ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
     json_filename = os.path.join(BENCHMARK_DIR, f"results_{filename_ts}.json")
-    ops = stats.get('total_ops', 0)
-    ops_per_sec = ops / duration if duration > 0 else 0
     cpu_model, cpu_freq, platform_name = get_cpu_info()
+
+    # ---------------------------------------------------------------------
+    # THE SCORE FORMULA (R-17 / MATH-01, audit B-01)
+    #
+    #   ops_per_second = total_operations / measured_phase_seconds
+    #
+    # ``measured_phase_seconds`` is the wall time during which the COUNTED ops
+    # were produced — the workload's post-warmup window ONLY, reported by the
+    # workers through :class:`_MeasuredPhase`. The warmup phase produces no
+    # counted ops, so schema v1 divided by ``warmup + measured`` instead and
+    # understated every score by
+    #
+    #     measured / (warmup + measured)     1 s run: 0.167   15 s: 0.750
+    #                                        60 s run: 0.923
+    #
+    # That factor depends on the requested duration, so v1 also leaked the
+    # user's duration choice into the ranking (a 60 s run out-scored a 15 s run
+    # on identical hardware purely from the artifact).
+    #
+    # Guard: a missing/non-positive/NaN denominator yields 0.0 rather than
+    # raising ZeroDivisionError or writing inf/nan into the corpus.
+    # ---------------------------------------------------------------------
+    if not (isinstance(measured, (int, float)) and measured > 0) or measured != measured:
+        logger.warning(
+            "Non-positive or non-finite measured duration (%r); scoring 0 ops/s "
+            "instead of dividing by it.", measured)
+        ops_per_sec = 0.0
+    else:
+        ops_per_sec = ops / measured
 
     if 'max_frequency' in stats:
         cpu_freq = stats['max_frequency']
 
     result_data = {
+        "schema_version": RESULT_SCHEMA_VERSION,
         "timestamp": timestamp,
-        "duration_seconds": round(duration, 4),
+        # Clamped: a non-positive measured phase scores 0.0 above, and storing a
+        # negative "duration" would only mislead consumers.
+        "duration_seconds": round(max(0.0, measured), 4),
         "total_operations": ops,
         "ops_per_second": round(ops_per_sec, 2),
         "num_threads": num_threads,
@@ -254,6 +368,12 @@ def save_benchmark_results(stats: Dict, duration: float, num_threads: int = 1) -
         },
         "file_path": json_filename
     }
+    # Provenance for the corrected denominator: what v1 packed into the single
+    # `duration_seconds` field is now split into measured + warmup.
+    if wall_time_seconds is not None:
+        result_data["wall_time_seconds"] = round(float(wall_time_seconds), 4)
+    if warmup_seconds is not None:
+        result_data["warmup_seconds"] = round(float(warmup_seconds), 4)
     try:
         with open(json_filename, 'w') as f:
             json.dump(result_data, f, indent=4)
@@ -265,8 +385,78 @@ def save_benchmark_results(stats: Dict, duration: float, num_threads: int = 1) -
     return result_data
 
 
+class _MeasuredPhase:
+    """Thread-safe record of each workload thread's MEASURED-phase window.
+
+    R-17 (MATH-01): the ops/sec denominator must be the window over which the
+    COUNTED ops were actually produced. ``_cpu_workload`` burns
+    ``WARMUP_DURATION`` seconds before it starts counting, so a denominator
+    taken from the RUN start dilutes every score by
+    ``measured / (warmup + measured)``.
+
+    Each worker records its own ``(start, end)`` ``time.monotonic()`` timestamps
+    around the counted phase. Two aggregates are derived:
+
+    * :attr:`max_window` — the longest single worker window. **This is the
+      denominator.** Every worker is wall-clock bounded to ``duration``, so all
+      windows are ≈ ``duration`` and the longest one is the phase length.
+    * :attr:`span` — the union (``max(end) - min(start)``). Diagnostic only: it
+      includes the thread-startup stagger, which is a GIL/scheduler artifact and
+      NOT a property of the workload. Measured swing for an identical
+      0.6 s / 4-thread config: union 0.767 s in one run, 1.233 s in another
+      (work/scratch/probe_math_r17_gil_cache.log + pytest run), while the
+      longest individual window stayed ~0.65 s. Dividing by the union would
+      therefore have made the score vary 60% run-to-run for no hardware reason.
+
+    ``time.monotonic()`` (not ``time.time()``) because the run spans seconds and
+    an NTP step adjustment mid-run would otherwise corrupt the denominator
+    (audit item 11).
+    """
+
+    __slots__ = ("_lock", "_spans")
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._spans: List[Tuple[float, float]] = []
+
+    def record(self, start: float, end: float) -> None:
+        """Append one worker's measured-phase window."""
+        with self._lock:
+            self._spans.append((start, end))
+
+    @property
+    def worker_count(self) -> int:
+        """How many workers have reported a window."""
+        with self._lock:
+            return len(self._spans)
+
+    @property
+    def max_window(self) -> float:
+        """Longest single measured window in seconds; ``0.0`` if none reported.
+
+        The score denominator: ``total_ops / max_window``.
+        """
+        with self._lock:
+            if not self._spans:
+                return 0.0
+            return max(end - start for start, end in self._spans)
+
+    @property
+    def span(self) -> float:
+        """Union of the recorded windows in seconds; ``0.0`` if none reported.
+
+        Diagnostic only — see the class docstring (startup stagger dominates it).
+        """
+        with self._lock:
+            if not self._spans:
+                return 0.0
+            return (max(end for _start, end in self._spans)
+                    - min(start for start, _end in self._spans))
+
+
 def _cpu_workload(duration: float, warmup_time: float, queue: queue.Queue[int], is_infinite: bool = False,
-                  stop_event: Optional[threading.Event] = None) -> int:
+                  stop_event: Optional[threading.Event] = None,
+                  measured_phase: Optional[_MeasuredPhase] = None) -> int:
     """
     CPU-intensive workload using heavy floating point math.
     Runs for a warmup period (results discarded) then for the specified duration.
@@ -276,15 +466,21 @@ def _cpu_workload(duration: float, warmup_time: float, queue: queue.Queue[int], 
     (audit V13 — runtime-verified), so the UI sets this event and the workload
     checks it between op batches. The math is unchanged: ops are counted exactly
     as before; the event only ends the loop early.
+
+    R-17 (MATH-01): ``measured_phase`` collects this thread's counted-phase
+    window so the caller can divide by the time the ops were ACTUALLY produced
+    instead of by warmup + duration. Ops counting is unchanged.
     """
-    warmup_end = time.time() + warmup_time
-    while time.time() < warmup_end:
+    warmup_end = time.monotonic() + warmup_time
+    while time.monotonic() < warmup_end:
         if stop_event is not None and stop_event.is_set():
             return 0
         for _ in range(100):
             _ = math.sin(123.456) * math.sqrt(789.012)
 
-    start_time = time.time()
+    # ---- MEASURED phase begins here. Everything counted below happens after
+    # ---- this timestamp; the warmup loop above never touched `local_ops`.
+    start_time = time.monotonic()
     local_ops = 0
     reported_ops = 0
     batch_size = 2000
@@ -292,7 +488,7 @@ def _cpu_workload(duration: float, warmup_time: float, queue: queue.Queue[int], 
 
     try:
         while True:
-            current_time = time.time()
+            current_time = time.monotonic()
             if stop_event is not None and stop_event.is_set():
                 break
             if not is_infinite and (current_time - start_time >= duration):
@@ -336,6 +532,13 @@ def _cpu_workload(duration: float, warmup_time: float, queue: queue.Queue[int], 
 
     except KeyboardInterrupt:
         pass
+    finally:
+        # R-17: record the window even on an interrupt — the ops counted above
+        # were produced inside it. (The pre-measured early `return 0` above
+        # never reaches this block, so a stopped-during-warmup thread reports
+        # no window.)
+        if measured_phase is not None:
+            measured_phase.record(start_time, time.monotonic())
 
     return local_ops
 
@@ -349,22 +552,61 @@ def execute_single_benchmark_run(
 ) -> Dict:
     """
     Executes the benchmark using threads.
-    Since _cpu_workload does pure C-math (math.sin, etc.) that releases the GIL,
-    threads provide true parallelism on multi-core systems.
+
+    HONESTY NOTE (R-17, audit B-02 — the docstring here was FALSE and is
+    corrected, the design is NOT): the workload is pure CPython ``math`` /
+    integer / bit arithmetic and those calls do **not** release the GIL.
+    Measured on this interpreter (CPython 3.14.10, GIL build —
+    ``work/scratch/probe_math_r17_gil_cache.log``):
+
+    * a pure ``sin/cos/sqrt/exp/log`` loop does 400k ops in 0.100 s with 1
+      thread, 0.111 s with 2 and 0.109 s with 4 — aggregate throughput *falls*
+      ~10% as threads are added;
+    * the real workload scales 1 thread -> ~1.67M ops/s and 4 threads ->
+      ~1.98-3.17M ops/s across 3 repetitions, i.e. ~1.2-1.9x, wildly variable.
+
+    So ``num_threads`` measures interpreter-level GIL contention plus scheduler
+    noise, NOT how many cores the CPU has. Scores taken with different thread
+    counts are not comparable as hardware performance, and
+    ``AnalyticsEngine.get_thread_efficiency`` reports that artifact. True
+    parallelism would require ``multiprocessing`` (imported at the top of this
+    module and still unused) — that is a redesign which would invalidate every
+    score on disk, so the threading model is deliberately left alone here.
+
+    MEASUREMENT SEMANTICS (R-17, MATH-01 / audit B-01) — the saved score is::
+
+        ops_per_second = total_operations / measured_phase_seconds
+
+    where ``measured_phase_seconds`` is the LONGEST worker post-warmup window
+    (see :class:`_MeasuredPhase`; the union span is rejected because it absorbs
+    thread-startup stagger, which swung 0.77 s -> 1.23 s for an identical
+    0.6 s / 4-thread config). The warmup phase produces no counted ops, so v1
+    divided by ``warmup + measured`` and understated every score by
+    ``measured / (warmup + measured)``. ``duration_seconds`` in the saved record
+    is now that measured phase; ``wall_time_seconds`` / ``warmup_seconds`` carry
+    the totals v1 folded into ``duration_seconds``.
+
+    ``progress_callback(total_ops, current_time, measure_start)`` receives the
+    MEASUREMENT-phase start (monotonic), not the run start, so the live ops/sec
+    and the progress bar are on the counted phase — the old basis showed no
+    progress during warmup and then diluted the live rate the same way the
+    saved score was (and the bar hit 100% ~5 s before the run ended).
 
     R-10 (plan §4.2/§6.5): ``stop_event`` is the cooperative stop channel. When
     it is set, the workload threads end early and NO result file is saved — an
     interrupted run must not pollute the corpus (this mirrors the old
     ``WorkerCancelled`` path, which also skipped the save). The return value
     carries ``{"interrupted": True, ...}`` instead of a result record.
-    Scoring math (ops counting, ops/duration, save schema) is untouched.
     """
     stats = {'total_ops': 0}
-    benchmark_start = time.time()
+    # R-17: monotonic for every MEASUREMENT (NTP steps cannot corrupt it);
+    # datetime is still used for the human-readable timestamp field.
+    run_start = time.monotonic()
+    measured_phase = _MeasuredPhase()
     stop_monitoring = threading.Event()
     freq_queue = queue.Queue()
 
-    logger.info("Starting benchmark: %ss (warmup %ss), %d threads, infinite=%s",
+    logger.info("Starting benchmark: %ss measured (+%ss warmup), %d threads, infinite=%s",
                 duration, WARMUP_DURATION, num_threads, is_infinite)
 
     # CPU frequency monitoring thread
@@ -380,7 +622,8 @@ def execute_single_benchmark_run(
     for _ in range(num_threads):
         t = threading.Thread(
             target=_cpu_workload,
-            args=(duration, WARMUP_DURATION, work_queue, is_infinite, stop_event),
+            args=(duration, WARMUP_DURATION, work_queue, is_infinite, stop_event,
+                  measured_phase),
             daemon=True
         )
         threads.append(t)
@@ -388,6 +631,10 @@ def execute_single_benchmark_run(
 
     # Wait for warmup
     time.sleep(WARMUP_DURATION)
+
+    # R-17: the counted phase starts here. Fallback basis for the denominator
+    # when no worker reported a window (mocked workload, thread-start failure).
+    measure_start = time.monotonic()
 
     stop_monitoring.set()
     monitor_thread.join()
@@ -401,10 +648,10 @@ def execute_single_benchmark_run(
             except Exception:
                 break
 
-        current_time = time.time()
-        if progress_callback and (current_time - benchmark_start > 0.1):
+        current_time = time.monotonic()
+        if progress_callback and (current_time - run_start > 0.1):
             if total_ops > 0:
-                progress_callback(total_ops, current_time, benchmark_start)
+                progress_callback(total_ops, current_time, measure_start)
 
         time.sleep(0.05)
 
@@ -418,6 +665,7 @@ def execute_single_benchmark_run(
     # Join all threads
     for t in threads:
         t.join(timeout=30)
+    measure_end = time.monotonic()
 
     # R-10: a cooperatively-stopped run is NOT saved (mirrors the old
     # WorkerCancelled path, which also skipped the save).
@@ -432,10 +680,38 @@ def execute_single_benchmark_run(
 
     stats['total_ops'] = total_ops
 
-    actual_duration = time.time() - benchmark_start
-    logger.info("Benchmark finished. Total operations: %d in %.2fs with %d threads.",
-                stats['total_ops'], actual_duration, num_threads)
-    return save_benchmark_results(stats, actual_duration, num_threads)
+    # --- denominator resolution (R-17 / MATH-01) -------------------------
+    # 1. the LONGEST worker-measured window — authoritative. Every worker is
+    #    wall-clock bounded to `duration`, so this is the measured phase length;
+    #    the union span is deliberately NOT used (it absorbs thread-startup
+    #    stagger, a GIL artifact — see _MeasuredPhase).
+    # 2. the main thread's post-warmup window — fallback when no worker
+    #    reported (mocked/stubbed workload, or a thread that died before
+    #    recording);
+    # 3. the requested duration — last resort;
+    # 4. 0.0 -> save_benchmark_results scores 0 ops/s instead of dividing.
+    measured_duration = measured_phase.max_window
+    if not (measured_duration > 0):
+        measured_duration = measure_end - measure_start
+    if not (measured_duration > 0):
+        measured_duration = float(duration) if isinstance(duration, (int, float)) else 0.0
+    wall_time = measure_end - run_start
+
+    logger.info("Benchmark finished. Total operations: %d in %.3fs measured "
+                "(%.3fs wall incl. %.1fs warmup) with %d threads.",
+                stats['total_ops'], measured_duration, wall_time,
+                WARMUP_DURATION, num_threads)
+    logger.debug("Measured windows: %d worker(s) reported; union span %.3fs "
+                 "(diagnostic only), denominator %.3fs.",
+                 measured_phase.worker_count, measured_phase.span,
+                 measured_duration)
+    return save_benchmark_results(
+        stats,
+        measured_duration,
+        num_threads,
+        warmup_seconds=WARMUP_DURATION,
+        wall_time_seconds=wall_time,
+    )
 
 
 def get_best_score_per_machine() -> List[Dict]:
@@ -527,9 +803,10 @@ def cleanup_invalid_scores() -> List[str]:
         except OSError as e:
             logger.error("Error deleting %s: %s", filename, e)
     # Invalidate caches that depend on all-score data
-    for key in ("_get_all_valid_scores", "get_best_score_per_machine",
-                "get_unique_cpu_models"):
-        _cache.pop(key, None)
+    with _CACHE_LOCK:
+        for key in ("_get_all_valid_scores", "get_best_score_per_machine",
+                    "get_unique_cpu_models"):
+            _cache.pop(key, None)
     _cleanup_expired_cache()
     return deleted_files
 

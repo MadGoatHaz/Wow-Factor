@@ -11,8 +11,10 @@ The authoritative on-disk shape is written by
 ``core.benchmark._get_all_valid_scores``::
 
     {
+      "schema_version":      int,       # v2 only; ABSENT on legacy v1 files
       "timestamp":         "YYYY-MM-DD HH:MM:SS",
-      "duration_seconds":  float,
+      "duration_seconds":  float,       # MEASURED phase (v2) / whole run (v1)
+      "wall_time_seconds": float,       # v2 only: measured + warmup + overhead
       "total_operations":  int,
       "ops_per_second":    float,
       "num_threads":       int,
@@ -28,6 +30,31 @@ The authoritative on-disk shape is written by
 ``ops_per_second``, a mapping ``system`` holding ``processor_model``);
 ``parse_result`` additionally coerces field types and returns ``None`` —
 never an exception — for records that cannot be represented.
+
+SCHEMA VERSIONS (R-17 / MATH-01)
+--------------------------------
+``schema_version`` is NOT a validity criterion: a v1 record is just as valid as
+a v2 one and both must keep loading (the shipped ``benchmark_results/`` corpus
+was 4056/4056 v1 when this was written and must never be silently dropped).
+The versions differ in what ``duration_seconds`` MEANS, which is why they are
+exposed on the model:
+
+* **v1** (no ``schema_version`` key on disk — every legacy file):
+  ``duration_seconds`` is the whole run wall time INCLUDING the 5 s warmup, and
+  ``ops_per_second = total_operations / duration_seconds``. The headline score is
+  therefore diluted by ``measured / (warmup + measured)`` — 0.167 at a 1 s
+  request, 0.750 at 15 s, 0.923 at 60 s.
+* **v2** (written from R-17 on): ``duration_seconds`` is the MEASURED phase only
+  and ``ops_per_second`` is the true throughput; ``wall_time_seconds`` carries
+  the total v1 stored in ``duration_seconds``.
+
+**v1 and v2 scores are NOT comparable.** For identical hardware a v2 score is
+``(warmup + measured) / measured`` times higher than the v1 score of the same
+run. Legacy files are deliberately never rewritten: the corpus is heterogeneous
+(1113 of 4056 files have ``duration_seconds < WARMUP_DURATION`` and cannot have
+been produced by the warmup-inflating code path), so a blanket correction would
+mis-state history. ``schema_version`` is what lets a consumer tell the two
+scales apart instead of mixing them silently.
 """
 
 from __future__ import annotations
@@ -76,6 +103,21 @@ class BenchmarkResult:
     num_threads: int
     system: SystemInfo
     file_path: str
+    # --- R-17 additive provenance (declared LAST so historical 7-argument
+    # --- positional construction keeps working; all three default to the legacy
+    # --- v1 reading, so every pre-existing instance is unchanged) -----------
+    #: On-disk schema version. ``1`` = legacy (``duration_seconds`` includes the
+    #: warmup phase, so ``ops_per_second`` is diluted — MATH-01); ``2`` = the
+    #: corrected scale. A record with no ``schema_version`` on disk is ``1``.
+    #: v1 and v2 scores are NOT comparable — see the module docstring.
+    schema_version: int = 1
+    #: Total run wall time including warmup (v2 records only; ``None`` for
+    #: legacy ones, where that total is what ``duration_seconds`` holds).
+    wall_time_seconds: float | None = None
+    #: Discarded warmup phase length (v2 records only; ``None`` for legacy
+    #: ones, which did not record it). ``wall_time_seconds - duration_seconds``
+    #: is warmup + teardown overhead.
+    warmup_seconds: float | None = None
 
     # -- convenience accessors (the UI uses THESE, never dict keys) ----------
 
@@ -117,9 +159,27 @@ class BenchmarkResult:
             and bool(self.system.processor_model)
         )
 
+    @property
+    def is_legacy_score(self) -> bool:
+        """True for a v1 record, whose ``ops_per_second`` is warmup-diluted.
+
+        R-17: a labelling aid for consumers that must keep the two score scales
+        apart (leaderboards, exports, "your old results" notes). It is NOT a
+        validity signal — a v1 record is a perfectly valid result and must keep
+        loading and displaying.
+        """
+        return self.schema_version < 2
+
     def to_dict(self) -> dict[str, Any]:
-        """Back to the authoritative nested on-disk shape (exporters only)."""
-        return {
+        """Back to the authoritative nested on-disk shape (exporters only).
+
+        R-17: the additive provenance keys (``schema_version``,
+        ``wall_time_seconds``, ``warmup_seconds``) are emitted ONLY when set, so
+        a legacy instance round-trips to exactly the historical 7-key shape that
+        the suite and the exporters pin, while a v2 record keeps its provenance
+        through a ``to_dict()`` -> ``parse_result()`` cycle.
+        """
+        record: dict[str, Any] = {
             "timestamp": self.timestamp,
             "duration_seconds": self.duration_seconds,
             "total_operations": self.total_operations,
@@ -132,6 +192,13 @@ class BenchmarkResult:
             },
             "file_path": self.file_path,
         }
+        if self.schema_version != 1:
+            record["schema_version"] = self.schema_version
+        if self.wall_time_seconds is not None:
+            record["wall_time_seconds"] = self.wall_time_seconds
+        if self.warmup_seconds is not None:
+            record["warmup_seconds"] = self.warmup_seconds
+        return record
 
 
 # ---------------------------------------------------------------------------
@@ -180,9 +247,45 @@ def parse_result(raw: Mapping[str, Any]) -> BenchmarkResult | None:
                 processor_frequency=str(system.get("processor_frequency", "")),
             ),
             file_path=str(raw.get("file_path", "")),
+            # R-17: additive provenance. Absent keys (every legacy v1 file)
+            # coerce to the v1 reading, so old records parse exactly as before.
+            schema_version=_coerce_schema_version(raw.get("schema_version")),
+            wall_time_seconds=_coerce_optional_seconds(
+                raw.get("wall_time_seconds")),
+            warmup_seconds=_coerce_optional_seconds(raw.get("warmup_seconds")),
         )
     except (TypeError, ValueError):
         return None
+
+
+def _coerce_schema_version(value: Any) -> int:
+    """Schema version of a raw record; missing or malformed -> ``1`` (legacy).
+
+    Never raises: an unparseable version is treated as the legacy scale rather
+    than dropping the record, because dropping legacy results would silently
+    delete the user's history (R-17 requirement: old scores keep loading).
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 1
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):  # pragma: no cover
+        return 1
+
+
+def _coerce_optional_seconds(value: Any) -> float | None:
+    """An optional duration field; missing/malformed/NaN -> ``None``.
+
+    Never raises, and never invents ``0.0`` for an absent field — ``None`` is
+    what tells a consumer "this record did not report it" (a legacy v1 file has
+    no ``wall_time_seconds`` at all).
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    seconds = float(value)
+    if seconds != seconds:  # NaN
+        return None
+    return seconds
 
 
 # ---------------------------------------------------------------------------

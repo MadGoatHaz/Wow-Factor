@@ -231,8 +231,29 @@ class AnalyticsEngine:
         std1 = statistics.stdev(ops1) if len(ops1) > 1 else 0
         std2 = statistics.stdev(ops2) if len(ops2) > 1 else 0
 
+        # NOTE (R-17): the percentage difference is undefined when mean2 == 0
+        # (every cpu2 run scored 0 — reachable, because the validity gate only
+        # checks key PRESENCE and the shipped corpus contains such files). It is
+        # reported as 0.0 here for contract stability; the winner below is
+        # decided from the MEANS so a zero-throughput CPU cannot win it.
         delta_percent = ((mean1 - mean2) / mean2 * 100) if mean2 != 0 else 0
-        winner = cpu1 if delta_percent > 0 else cpu2
+
+        # R-17 (audit A-03): decide the winner from the MEANS, not from the
+        # derived percentage. The old line (`cpu1 if delta_percent > 0 else
+        # cpu2`) had two defects: an exact tie handed the win to cpu2, and
+        # mean2 == 0 collapsed delta_percent to 0 so the ZERO-throughput CPU was
+        # declared the winner over a CPU with real scores. `winner` is now None
+        # on an exact tie. The Compare UI renders a TIE banner from
+        # `performance_delta_percent` and never reads `winner` when |delta| <
+        # 0.05 (ui/screens/views/charts.py::_display_comparison), and
+        # winner-is-None implies mean1 == mean2 implies delta == 0, so None is
+        # never surfaced.
+        if mean1 > mean2:
+            winner: Optional[str] = cpu1
+        elif mean2 > mean1:
+            winner = cpu2
+        else:
+            winner = None
 
         min1, max1 = min(ops1), max(ops1)
         min2, max2 = min(ops2), max(ops2)
@@ -240,13 +261,33 @@ class AnalyticsEngine:
         overlap_end = min(max1, max2)
         has_overlap = overlap_start <= overlap_end
 
-        pooled_var = (((len(ops1) - 1) * std1**2
-                       + (len(ops2) - 1) * std2**2)
-                      / (len(ops1) + len(ops2) - 2))
-        se_diff = ((pooled_var * (1/len(ops1) + 1/len(ops2))) ** 0.5
-                   if pooled_var > 0 else 0)
-        t_stat = (abs(mean1 - mean2) / se_diff
-                  if se_diff > 0 else 0)
+        # R-17 (audit A-01, REPRODUCED — work/scratch/probe_math_r17.log P4):
+        # the pooled-variance denominator is the total DEGREES OF FREEDOM,
+        # n1 + n2 - 2. With one sample per CPU that is 0 and the old expression
+        # raised an unhandled ZeroDivisionError (Compare CPU screen, two CPUs
+        # with a single run each). With <= 2 samples total there is no
+        # within-group variance to pool at all, so the estimate is UNDEFINED
+        # rather than zero: report it as None and keep t_statistic at the
+        # module's existing "not computable" 0. `degrees_of_freedom` is exposed
+        # so a consumer can tell "t = 0 because the CPUs are identical" from
+        # "t could not be estimated".
+        #
+        # For n1 + n2 > 2 the textbook pooled estimate is unchanged:
+        #   s_p^2 = ((n1-1)s1^2 + (n2-1)s2^2) / (n1+n2-2)
+        #   SE(diff) = sqrt(s_p^2 * (1/n1 + 1/n2)),  t = |mean1-mean2| / SE
+        dof = len(ops1) + len(ops2) - 2
+        if dof > 0:
+            pooled_var: Optional[float] = (((len(ops1) - 1) * std1 ** 2
+                                            + (len(ops2) - 1) * std2 ** 2)
+                                           / dof)
+            se_diff = ((pooled_var * (1 / len(ops1) + 1 / len(ops2))) ** 0.5
+                       if pooled_var > 0 else 0)
+            t_stat = (abs(mean1 - mean2) / se_diff
+                      if se_diff > 0 else 0)
+        else:
+            pooled_var = None
+            se_diff = 0.0
+            t_stat = 0.0
 
         combined_n = len(ops1) + len(ops2)
         overall_range = max(max1, max2) - min(min1, min2)
@@ -271,6 +312,9 @@ class AnalyticsEngine:
             'std_dev_cpu2': round(std2, 2),
             'sample_count_cpu1': len(ops1),
             'sample_count_cpu2': len(ops2),
+            'degrees_of_freedom': dof,
+            'pooled_variance': (round(pooled_var, 4)
+                                if pooled_var is not None else None),
             'has_performance_overlap': has_overlap,
             'overlap_range': (f'{round(overlap_start, 2)}-'
                               f'{round(overlap_end, 2)}')
@@ -301,8 +345,16 @@ class AnalyticsEngine:
         std1 = statistics.stdev(ops1) if len(ops1) > 1 else 0
         std2 = statistics.stdev(ops2) if len(ops2) > 1 else 0
 
+        # R-17 (audit A-03, same defect as compare_cpu_profiles): decide from
+        # the MEANS, never from the derived percentage — a zero-throughput
+        # platform2 used to win by collapsing delta_percent to 0. None on a tie.
         delta_percent = ((mean1 - mean2) / mean2 * 100) if mean2 != 0 else 0
-        winner = platform1 if delta_percent > 0 else platform2
+        if mean1 > mean2:
+            winner: Optional[str] = platform1
+        elif mean2 > mean1:
+            winner = platform2
+        else:
+            winner = None
 
         return {
             'platform1': platform1,
