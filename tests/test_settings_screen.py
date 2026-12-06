@@ -159,8 +159,12 @@ class TestDataSection:
             "num_threads": 1,
             "system": {"processor_model": "AMD Ryzen 9", "platform": "linux"},
         }
-        (target / "valid.json").write_text(json.dumps(valid), encoding="utf-8")
-        (target / "corrupt.json").write_text("{not json", encoding="utf-8")
+        # FIX-D24(a): result files carry the ``results_`` prefix this package
+        # writes. Cleanup acts ONLY on that prefix, so a test corpus that used
+        # bare ``valid.json`` / ``corrupt.json`` names would now be spared —
+        # asserting the old destructive contract instead of the fixed one.
+        (target / "results_valid.json").write_text(json.dumps(valid), encoding="utf-8")
+        (target / "results_corrupt.json").write_text("{not json", encoding="utf-8")
         monkeypatch.setattr(benchmark, "BENCHMARK_DIR", str(target))
         monkeypatch.setattr(benchmark, "_cache", type(benchmark._cache)())
         monkeypatch.setattr(results, "BENCHMARK_DIR", str(target))
@@ -191,8 +195,8 @@ class TestDataSection:
             await pilot.pause()
 
             # D1 regression: the file is REALLY deleted.
-            assert not (target / "corrupt.json").exists()
-            assert (target / "valid.json").exists()
+            assert not (target / "results_corrupt.json").exists()
+            assert (target / "results_valid.json").exists()
 
     async def test_export_directory_disclosed(self):
         from core.exporters import EXPORT_DIR

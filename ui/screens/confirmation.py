@@ -18,6 +18,7 @@ Scores" used to delete nothing) and reports the real count.
 
 from __future__ import annotations
 
+from functools import partial
 from typing import Optional
 
 from textual import on
@@ -26,6 +27,70 @@ from textual.binding import Binding
 from textual.containers import Container, Horizontal
 from textual.screen import ModalScreen
 from textual.widgets import Button, Static
+
+
+def _report_cleanup(report, app) -> None:
+    """Worker-thread body: run the destructive cleanup, then report on the UI
+    thread. FIX-D24(b)/(c).
+
+    The reconciliation is the point: the modal promised ``count`` files, and
+    this says what ACTUALLY happened — deleted, failed, and deliberately spared
+    because they are not ``results_*.json``. A number the action did not
+    achieve is never claimed.
+    """
+    try:
+        summary = report()
+    except Exception as exc:  # noqa: BLE001 — surfaced, never swallowed
+        app.call_from_thread(
+            app.notify,
+            f"✘ Clear Invalid Scores failed — {type(exc).__name__}: {exc}",
+            severity="error",
+            timeout=10,
+        )
+        return
+
+    def _announce() -> None:
+        deleted = len(summary.deleted)
+        failed = len(summary.failed)
+        spared = len(summary.spared)
+        if deleted and not failed:
+            app.notify(
+                f"Deleted {deleted} invalid file(s).", severity="success"
+            )
+        elif deleted:
+            app.notify(
+                f"Deleted {deleted} invalid file(s); "
+                f"{failed} could not be removed.",
+                severity="warning",
+                timeout=10,
+            )
+        elif failed:
+            app.notify(
+                f"✘ Could not remove {failed} invalid file(s).",
+                severity="error",
+                timeout=10,
+            )
+        else:
+            app.notify("No invalid score files found.", severity="warning")
+        if spared:
+            # FIX-D24(a): say so, rather than silently leaving them.
+            app.notify(
+                f"{spared} non-result file(s) in the results directory were "
+                "left untouched (only results_*.json are cleared).",
+                severity="warning",
+                timeout=10,
+            )
+        if failed:
+            for name, reason in summary.failed[:5]:
+                app.notify(f"✘ {name}: {reason}", severity="error", timeout=10)
+
+    app.call_from_thread(_announce)
+    # NOTE: no ``get_index().refresh()`` here. ``cleanup_invalid_scores_report``
+    # already refreshes the index for the directory it actually deleted from
+    # (the write-guard-resolved one), and refreshing the DEFAULT directory here
+    # would scan a different corpus under an active test guard. The Settings
+    # screen re-reads its own counts through its existing ``_load_counts``
+    # worker in ``_clear_invalid_done``.
 
 
 class ConfirmModal(ModalScreen[bool]):
@@ -169,21 +234,27 @@ class ConfirmModal(ModalScreen[bool]):
         self.dismiss(ran)
 
     def _clear_invalid_scores(self) -> bool:
-        """Delete invalid/corrupt result files; report the REAL count (D1)."""
-        from core.benchmark import cleanup_invalid_scores
-        from core.results import get_index
+        """Dispatch the destructive cleanup to a WORKER (FIX-D24(c)).
 
-        deleted = cleanup_invalid_scores()
-        # Keep the shared index honest so counts refresh everywhere.
-        get_index().refresh()
-        if deleted:
-            self.app.notify(
-                f"Deleted {len(deleted)} invalid file(s).", severity="success"
-            )
-        else:
-            self.app.notify(
-                "No invalid score files found.", severity="warning"
-            )
+        It used to run ``cleanup_invalid_scores()`` + ``get_index().refresh()``
+        INLINE on the UI thread: a full scan+delete of the corpus froze the TUI
+        on a destructive action the user could not interrupt. The modal now
+        dismisses immediately and the worker reports the real outcome through
+        ``app.notify``.
+
+        ``self.app`` is captured BEFORE the dismiss — a dismissed screen's
+        ``.app`` raises ``NoActiveAppError`` once it leaves the stack (verified
+        at runtime, work/scratch/errorhandling/probe_worker_api.log).
+        """
+        from core.benchmark import cleanup_invalid_scores_report
+
+        app = self.app
+        app.run_worker(
+            partial(_report_cleanup, cleanup_invalid_scores_report, app),
+            thread=True,
+            group="corpus_cleanup",
+            exclusive=True,
+        )
         return True
 
     def _delete_profile(self) -> bool:

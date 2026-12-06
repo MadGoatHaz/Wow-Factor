@@ -24,7 +24,7 @@ from textual.screen import ModalScreen
 from textual.widgets import Button, Static
 from textual.widgets._toast import Toast
 
-from conftest import pilot_app, wowfactor_app
+from conftest import pause_until, pilot_app, wowfactor_app
 from ui.screens.confirmation import ConfirmModal
 
 
@@ -34,6 +34,11 @@ def _write_benchmark_file(directory, name: str, payload: dict | str) -> None:
         path.write_text(payload, encoding="utf-8")
     else:
         path.write_text(json.dumps(payload), encoding="utf-8")
+
+
+def _toasts(pilot) -> list:
+    """Toast widgets currently on screen (empty until a notify lands)."""
+    return list(pilot.app.screen.query(Toast))
 
 
 def _valid_result(cpu: str = "AMD Ryzen 9") -> dict:
@@ -49,15 +54,23 @@ def _valid_result(cpu: str = "AMD Ryzen 9") -> dict:
 
 @pytest.fixture
 def corpus_with_junk(tmp_path, monkeypatch):
-    """One valid result + one corrupt file + one schema-invalid file."""
+    """One valid result + one corrupt file + one schema-invalid file.
+
+    FIX-D24(a): every file here carries the ``results_`` prefix, because
+    cleanup now deletes ONLY ``results_*.json``. The pre-fix cleanup deleted
+    every ``*.json``, so these fixtures used to be able to use bare names —
+    and that is exactly the over-deletion the fix removes.
+    """
     import core.benchmark as benchmark
     import core.results as results
 
     target = tmp_path / "benchmark_results"
     target.mkdir()
-    _write_benchmark_file(target, "valid.json", _valid_result())
-    _write_benchmark_file(target, "corrupt.json", "{not json")
-    _write_benchmark_file(target, "schema_invalid.json", {"ops_per_second": 5.0})
+    _write_benchmark_file(target, "results_valid.json", _valid_result())
+    _write_benchmark_file(target, "results_corrupt.json", "{not json")
+    _write_benchmark_file(
+        target, "results_schema_invalid.json", {"ops_per_second": 5.0}
+    )
 
     monkeypatch.setattr(benchmark, "BENCHMARK_DIR", str(target))
     monkeypatch.setattr(benchmark, "_cache", type(benchmark._cache)())
@@ -97,7 +110,7 @@ class TestCancelPaths:
 
         target = tmp_path / "benchmark_results"
         target.mkdir()
-        _write_benchmark_file(target, "corrupt.json", "{not json")
+        _write_benchmark_file(target, "results_corrupt.json", "{not json")
         monkeypatch.setattr(benchmark, "BENCHMARK_DIR", str(target))
         monkeypatch.setattr(benchmark, "_cache", type(benchmark._cache)())
 
@@ -111,7 +124,7 @@ class TestCancelPaths:
             await pilot.pause()
             # The modal is gone and NOTHING was deleted.
             assert not isinstance(pilot.app.screen, ConfirmModal)
-            assert (target / "corrupt.json").exists(), (
+            assert (target / "results_corrupt.json").exists(), (
                 "cancel must not run the destructive action"
             )
 
@@ -152,13 +165,20 @@ class TestClearInvalidAction:
             modal = pilot.app.screen
             await pilot.pause()  # let the dialog mount before driving it
             modal.action_confirm()
-            await pilot.pause()
+            # FIX-D24(c): the destructive scan+delete now runs on a WORKER, so
+            # the modal dismisses immediately and the outcome lands a few loop
+            # turns later. Wait for the file to actually disappear instead of
+            # counting pauses.
+            await pause_until(
+                pilot,
+                lambda: not (corpus_with_junk / "results_corrupt.json").exists(),
+            )
             await pilot.pause()
 
             # 1. The real files are gone; the valid one survives.
-            assert not (corpus_with_junk / "corrupt.json").exists()
-            assert not (corpus_with_junk / "schema_invalid.json").exists()
-            assert (corpus_with_junk / "valid.json").exists()
+            assert not (corpus_with_junk / "results_corrupt.json").exists()
+            assert not (corpus_with_junk / "results_schema_invalid.json").exists()
+            assert (corpus_with_junk / "results_valid.json").exists()
             # 2. The callback got True.
             assert seen_results == [True]
             # 3. The real count was reported through notify (D1: not a stub).
@@ -174,7 +194,7 @@ class TestClearInvalidAction:
 
         clean = tmp_path / "clean_results"
         clean.mkdir()
-        _write_benchmark_file(clean, "valid.json", _valid_result())
+        _write_benchmark_file(clean, "results_valid.json", _valid_result())
         monkeypatch.setattr(benchmark, "BENCHMARK_DIR", str(clean))
         monkeypatch.setattr(benchmark, "_cache", type(benchmark._cache)())
         monkeypatch.setattr(results, "BENCHMARK_DIR", str(clean))
@@ -190,14 +210,14 @@ class TestClearInvalidAction:
             modal = pilot.app.screen
             await pilot.pause()  # let the dialog mount before driving it
             modal.action_confirm()
-            await pilot.pause()
+            await pause_until(pilot, lambda: _toasts(pilot))
             await pilot.pause()
             toasts = list(pilot.app.screen.query(Toast))
             messages = " ".join(
                 str(t._notification.message) for t in toasts
             )
             assert "No invalid score files found" in messages
-            assert (clean / "valid.json").exists()
+            assert (clean / "results_valid.json").exists()
 
 
 class TestDeleteProfileAction:

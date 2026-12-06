@@ -275,15 +275,30 @@ class SettingsScreen(BaseScreen):
         event.stop()
         index = get_index()
         counts = index.counts()
-        total = counts.invalid + counts.corrupt
+        # FIX-D24(b): the number in the modal must be the number the action can
+        # actually delete. ``counts.invalid + counts.corrupt`` includes files
+        # that are NOT ``results_*.json`` — those are the user's own data and
+        # cleanup spares them — so counting them here promised a deletion that
+        # would never happen. The deletable subset is the same list
+        # ``cleanup_invalid_scores_report`` acts on.
+        deletable = len(index.deletable_problems())
+        spared = (counts.invalid + counts.corrupt) - deletable
+        body = (
+            f"Found {deletable} invalid/corrupt result file(s). "
+            "Delete them permanently?"
+        )
+        if spared:
+            body += (
+                f"\n\n{spared} other file(s) in this directory are not "
+                "results_*.json and will be LEFT UNTOUCHED."
+            )
         self.app.push_screen(
             ConfirmModal(
                 title="CLEAR INVALID SCORES",
-                body=f"Found {total} invalid/corrupt result file(s). "
-                     "Delete them permanently?",
+                body=body,
                 confirm_label="Clear All",
                 action="CLEAR_INVALID",
-                count=total,
+                count=deletable,
             ),
             callback=self._clear_invalid_done,
         )

@@ -16,10 +16,12 @@ import math
 import threading
 import queue
 import warnings
+from dataclasses import dataclass, field
 
 from core import paths
 from core.atomic_write import atomic_open
 from core.exceptions import BenchmarkSaveError
+from core.results import get_index, scan_results
 
 # NOTE (R-16/C5): the former `from core.power import PowerPlanManager` import
 # was DEAD — nothing in the run path used it, and wiring a power plan into
@@ -356,16 +358,16 @@ def _get_all_valid_scores() -> List[Dict]:
         # behavior for every caller.
         _set_in_cache(cache_key, [])
         return []
-    scores = []
-    for filename in [f for f in os.listdir(BENCHMARK_DIR) if f.endswith('.json')]:
-        try:
-            with open(os.path.join(BENCHMARK_DIR, filename), 'r') as f:
-                data = json.load(f)
-                if ('ops_per_second' in data and 'system' in data
-                        and 'processor_model' in data.get('system', {})):
-                    scores.append(data)
-        except (json.JSONDecodeError, KeyError):
-            pass
+
+    # FIX-D06: this reader used to walk the corpus itself and catch ONLY
+    # ``(json.JSONDecodeError, KeyError)``. A corpus file holding one stray
+    # 0xFF byte raised UnicodeDecodeError (a ValueError, NOT a JSONDecodeError)
+    # and a file at mode 000 raised PermissionError (neither) — both escaped to
+    # the UI thread through analytics_engine._load_scores, killing Insights and
+    # Compare while Scores (which uses core.results.ResultIndex) stayed fine.
+    # It now routes through core.results.scan_results, THE single corpus
+    # reader, so every reader in the package shares one error contract.
+    scores, _unreadable = scan_results(BENCHMARK_DIR)
     _set_in_cache(cache_key, scores)
     return scores
 
@@ -950,43 +952,132 @@ def get_unique_cpu_models() -> List[str]:
     return unique_models
 
 
-def cleanup_invalid_scores() -> List[str]:
+@dataclass
+class CleanupReport:
+    """What "Clear Invalid Scores" counted, deleted, and deliberately spared.
+
+    FIX-D24(b): the modal shows ``counted``; this report says what actually
+    happened, so the number the user saw and the number acted on are the same
+    number, and anything unexpected is reported instead of hidden.
+
+    Attributes:
+        counted: files the corpus scan classified as invalid/corrupt AND
+            eligible for deletion (``results_*.json``). This is the number the
+            confirmation modal displays.
+        deleted: basenames actually removed.
+        failed: ``(basename, reason)`` for eligible files that could NOT be
+            removed (permissions, a file that vanished mid-scan). Never silent.
+        spared: basenames classified invalid/corrupt but NOT deleted because
+            they are not ``results_*.json`` — the user's own files, left alone
+            (FIX-D24(a)).
+    """
+
+    counted: Optional[int] = None
+    deleted: list = field(default_factory=list)
+    failed: list = field(default_factory=list)
+    spared: list = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        # ``counted`` is derived ONLY when the caller omits it, so a report
+        # built by hand can never disagree with its own contents. The sentinel
+        # is ``None``, NOT ``0``: ``0`` is a legitimate value (a corpus whose
+        # only problem file is a spared non-result has counted == 0), and
+        # treating it as "unset" would report the spared files as counted —
+        # caught by test_counted_is_zero_when_only_unrelated_files_are_bad.
+        if self.counted is None:
+            self.counted = (
+                len(self.deleted) + len(self.failed) + len(self.spared)
+            )
+
+    @property
+    def acted_on(self) -> int:
+        """Files the action touched: deleted + failed + spared."""
+        return len(self.deleted) + len(self.failed) + len(self.spared)
+
+
+def cleanup_invalid_scores_report() -> CleanupReport:
+    """Delete invalid/corrupt RESULT files; report what happened (FIX-D24).
+
+    Three defects closed here, all reproduced first in
+    ``work/scratch/errorhandling/probe_before.log``:
+
+    * **(a) over-deletion** — the old body deleted EVERY ``*.json`` in the
+      corpus directory (probe P4 destroyed ``my_important_notes.json``). It now
+      acts only on ``results_*.json``, the prefix this package writes; anything
+      else is reported in ``spared`` and left on disk.
+    * **(b) counted != deleted** — the old body used a PRESENCE-only check
+      (``'ops_per_second' not in data``), while the modal counted through
+      ``ResultIndex``, which uses the stricter ``parse_result`` contract. A
+      record with ``ops_per_second: "not a number"`` was counted but never
+      deleted (probe P5: "Found 1", deleted 0). Both sides now read the SAME
+      :meth:`core.results.ResultIndex.deletable_problems` list.
+    * **(c) crash-after-count** — the old body caught only
+      ``(json.JSONDecodeError, KeyError)``, so a non-UTF-8 or mode-000 file
+      raised ``UnicodeDecodeError``/``PermissionError`` AFTER the modal had
+      already promised to delete it. Reads now go through
+      :func:`core.results.read_result_file`, which never raises.
+
+    FIX-CORPUS-ISOLATION is preserved: the target directory still resolves
+    through the write guard, so an unpatched test call can never delete the
+    user's real corpus.
+    """
     # FIX-CORPUS-ISOLATION: cleanup DELETES files — it is a mutation and
     # resolves through the write guard like save_benchmark_results, so an
     # unpatched test-suite call can never delete the user's corpus files.
     target_dir = _resolve_write_dir()
-    if not os.path.exists(target_dir):
-        return []
-    json_files = [f for f in os.listdir(target_dir) if f.endswith('.json')]
-    if not json_files:
-        return []
+    if not os.path.isdir(target_dir):
+        return CleanupReport()
 
-    invalid_files = []
-    for filename in json_files:
-        try:
-            with open(os.path.join(target_dir, filename), 'r') as f:
-                data = json.load(f)
-                if ('ops_per_second' not in data or 'system' not in data
-                        or 'processor_model' not in data.get('system', {})):
-                    invalid_files.append(filename)
-        except (json.JSONDecodeError, KeyError):
-            invalid_files.append(filename)
+    # ONE classification, shared with the modal's count (FIX-D24(b)). The index
+    # is keyed by absolute directory, so this is the same snapshot the UI read.
+    index = get_index(target_dir)
+    index.refresh()
+    problems = index.problems()
 
-    deleted_files = []
-    for filename in invalid_files:
+    eligible = [p for p in problems if p.deletable]
+    spared = [p.name for p in problems if not p.deletable]
+
+    deleted: List[str] = []
+    failed: List[Tuple[str, str]] = []
+    for problem in eligible:
         try:
-            os.remove(os.path.join(target_dir, filename))
-            deleted_files.append(filename)
-            logger.info("Deleted invalid score file: %s", filename)
-        except OSError as e:
-            logger.error("Error deleting %s: %s", filename, e)
+            os.remove(problem.path)
+            deleted.append(problem.name)
+            logger.info("Deleted invalid score file: %s (%s)",
+                        problem.name, problem.reason)
+        except OSError as exc:
+            # Never raise after the count was shown: report it instead.
+            failed.append((problem.name, f"{type(exc).__name__}: {exc}"))
+            logger.error("Error deleting %s: %s", problem.name, exc)
+
     # Invalidate caches that depend on all-score data
     with _CACHE_LOCK:
         for key in ("_get_all_valid_scores", "get_best_score_per_machine",
                     "get_unique_cpu_models"):
             _cache.pop(key, None)
     _cleanup_expired_cache()
-    return deleted_files
+    # The index is now stale (files are gone) — refresh so the next count the
+    # UI shows is the post-deletion truth, not a snapshot of deleted files.
+    index.refresh()
+
+    return CleanupReport(
+        counted=len(eligible),
+        deleted=deleted,
+        failed=failed,
+        spared=spared,
+    )
+
+
+def cleanup_invalid_scores() -> List[str]:
+    """Back-compatible wrapper: the basenames :func:`cleanup_invalid_scores_report`
+    actually deleted.
+
+    Existing callers/tests only ever consumed the deleted list; the full
+    reconciliation (counted vs deleted vs spared vs failed) is available on the
+    report function for the UI, which must not claim a number the action did
+    not achieve.
+    """
+    return cleanup_invalid_scores_report().deleted
 
 
 def parse_date(date_str: str) -> Optional[datetime.datetime]:

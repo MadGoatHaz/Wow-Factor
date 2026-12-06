@@ -6,7 +6,6 @@ Allows comparing two benchmark runs side-by-side with percentage differences.
 
 from __future__ import annotations
 
-import json
 import logging
 import os
 from dataclasses import dataclass
@@ -14,6 +13,7 @@ from functools import lru_cache
 from typing import Any
 
 from core import paths
+from core.results import read_result_file
 
 logger = logging.getLogger(__name__)
 
@@ -92,24 +92,34 @@ class ResultsComparator:
 
     @lru_cache(maxsize=128)  # noqa: B019
     def load_result(self, filename: str) -> dict[str, Any] | None:
-        """Load a single benchmark result from file."""
+        """Load a single benchmark result from file.
+
+        FIX-D06: routed through :func:`core.results.read_result_file`, the
+        package's single corpus-read contract. This reader used to catch
+        ``(json.JSONDecodeError, OSError)`` — which misses ``UnicodeDecodeError``
+        (a ``ValueError`` that is NOT a ``JSONDecodeError``), so a non-UTF-8
+        corpus file would have crashed it too. Its own required-field check is
+        deliberately KEPT: it is stricter than ``is_valid_result`` (it also
+        wants ``duration_seconds`` and ``total_operations``) and narrowing it
+        would change what this comparator reports.
+        """
         filepath = os.path.join(self.data_dir, filename)
-        try:
-            with open(filepath) as f:
-                data = json.load(f)
-
-            # Validate required fields
-            required_fields: list[str] = [
-                "ops_per_second",
-                "duration_seconds",
-                "total_operations",
-            ]
-            if not all(field in data for field in required_fields):
-                return None
-
-            return data
-        except (json.JSONDecodeError, OSError):
+        data, error = read_result_file(filepath)
+        if error is not None:
             return None
+
+        # Validate required fields
+        required_fields: list[str] = [
+            "ops_per_second",
+            "duration_seconds",
+            "total_operations",
+        ]
+        if not isinstance(data, dict) or not all(
+            field in data for field in required_fields
+        ):
+            return None
+
+        return data
 
     def compare_runs(
         self,

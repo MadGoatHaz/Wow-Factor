@@ -80,12 +80,17 @@ class TestGuardWiring:
         assert _corpus_snapshot(REAL_CORPUS) == before
 
     def test_cleanup_invalid_scores_cannot_delete_real_corpus_files(self):
-        """cleanup DELETES — under the guard it only ever deletes sandbox files."""
+        """cleanup DELETES — under the guard it only ever deletes sandbox files.
+
+        FIX-D24(a): the sentinel carries the ``results_`` prefix because
+        cleanup now deletes ONLY ``results_*.json``. The guard's job is
+        unchanged — it decides WHERE cleanup may act, not WHICH files it spares.
+        """
         before = _corpus_snapshot(REAL_CORPUS)
-        sentinel = _sandbox_dir() / "sentinel_invalid.json"
+        sentinel = _sandbox_dir() / "results_sentinel_invalid.json"
         sentinel.write_text("{ not json", encoding="utf-8")
         deleted = bm.cleanup_invalid_scores()
-        assert "sentinel_invalid.json" in deleted
+        assert "results_sentinel_invalid.json" in deleted
         assert not sentinel.exists()
         # cleanup resolved to the sandbox, not the corpus: the real corpus
         # snapshot is identical (the autouse guard re-checks after the test —

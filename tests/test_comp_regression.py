@@ -116,16 +116,24 @@ class TestRegressionComprehensive(unittest.TestCase):
             self.assertEqual(score['system']['processor_model'], "Test CPU Model 1")
 
     def test_cleanup_invalid_scores(self):
-        """Test cleanup of invalid scores"""
+        """Test cleanup of invalid scores.
+
+        FIX-D24(a): filenames now carry the ``results_`` prefix this package
+        writes. The pre-fix body deleted EVERY ``*.json`` in the corpus
+        directory, so this test's old ``invalid1.json`` / ``valid.json`` names
+        asserted the destructive behavior itself. The unrelated-file case is
+        covered explicitly by
+        ``tests/test_error_handling_batch.py``.
+        """
         # Create invalid files
-        with open(os.path.join(self.corpus_dir, "invalid1.json"), 'w') as f:
+        with open(os.path.join(self.corpus_dir, "results_invalid1.json"), 'w') as f:
             f.write("{invalid json")
 
-        with open(os.path.join(self.corpus_dir, "invalid2.json"), 'w') as f:
+        with open(os.path.join(self.corpus_dir, "results_invalid2.json"), 'w') as f:
             json.dump({"incomplete": "data"}, f)
 
         # Create valid file
-        with open(os.path.join(self.corpus_dir, "valid.json"), 'w') as f:
+        with open(os.path.join(self.corpus_dir, "results_valid.json"), 'w') as f:
             json.dump({
                 "timestamp": "2025-11-20 10:00:00",
                 "duration_seconds": 15.0,
@@ -144,7 +152,7 @@ class TestRegressionComprehensive(unittest.TestCase):
         self.assertEqual(len(deleted), 2, "Should delete 2 invalid files")
 
         # Verify valid file still exists
-        self.assertTrue(os.path.exists(os.path.join(self.corpus_dir, "valid.json")))
+        self.assertTrue(os.path.exists(os.path.join(self.corpus_dir, "results_valid.json")))
 
     def test_format_large_number(self):
         """Test number formatting function"""

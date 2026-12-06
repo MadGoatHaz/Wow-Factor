@@ -331,6 +331,142 @@ def _coerce_optional_seconds(value: Any) -> float | None:
 
 
 # ---------------------------------------------------------------------------
+# THE corpus reader — one definition of "can I read this file?" (FIX-D06)
+# ---------------------------------------------------------------------------
+# THE DEFECT
+# ----------
+# Three readers walked ``benchmark_results/`` with THREE different error
+# contracts, so a file that one reader skipped silently crashed another:
+#
+#   core.results.ResultIndex._load_slot   caught (OSError, ValueError,
+#                                          UnicodeDecodeError)   -> correct
+#   core.benchmark._get_all_valid_scores caught (json.JSONDecodeError, KeyError)
+#   core.benchmark.cleanup_invalid_scores caught (json.JSONDecodeError, KeyError)
+#
+# ``UnicodeDecodeError`` IS a ``ValueError`` but is NOT a ``JSONDecodeError``,
+# and ``PermissionError`` (a file at mode 000, a corpus on a dropped mount) is
+# neither. So one ``x.json`` containing a stray 0xFF byte — or one unreadable
+# file — made ``Scores`` fine while ``Insights``, ``Compare`` and
+# ``Settings -> Clear Invalid Scores`` all died with an unhandled exception.
+#
+# THE FIX
+# -------
+# :func:`read_result_file` below is the ONLY place a corpus file is opened.
+# Every reader in the package routes through it, so the contract cannot drift
+# again: it returns ``(payload, error)`` and NEVER raises. Readers decide what
+# to do with an error (skip, count as corrupt, offer to delete); none of them
+# have to know which exception class a given failure produces.
+#
+# ``OSError`` + ``ValueError`` is deliberately the whole tuple:
+#   * ``ValueError`` covers ``json.JSONDecodeError`` (a subclass) AND
+#     ``UnicodeDecodeError`` (via ``UnicodeError``) AND ``int("nope")``;
+#   * ``OSError`` covers ``PermissionError``, ``FileNotFoundError``,
+#     ``IsADirectoryError`` and every other ``open()`` refusal.
+# Neither is a guess: both were reproduced against a real temp corpus
+# (work/scratch/errorhandling/probe_before.log P1/P2).
+
+#: The single error contract for reading a corpus file. Exported so tests and
+#: callers can assert on the SAME tuple the reader uses.
+CORPUS_READ_ERRORS: tuple[type[BaseException], ...] = (OSError, ValueError)
+
+#: Filename prefix every record written by ``core.benchmark.save_benchmark_results``
+#: carries (``results_<stamp>[_pid_seq].json``). FIX-D24(a): the destructive
+#: cleanup acts ONLY on files with this prefix, so an unrelated ``*.json`` a
+#: user keeps in the corpus directory is never destroyed.
+RESULT_FILE_PREFIX = "results_"
+
+
+def is_result_file_name(name: str) -> bool:
+    """True for a filename this package would ever WRITE as a result record.
+
+    ``results_*.json`` — the shape ``core.benchmark._next_result_filename``
+    produces. Anything else (``notes.json``, ``my_scores.json``, a stray
+    ``config.json``) is NOT a result record and must never be a deletion
+    target, however malformed its contents are.
+    """
+    return name.startswith(RESULT_FILE_PREFIX) and name.endswith(".json")
+
+
+def read_result_file(path: str) -> tuple[Any, str | None]:
+    """Read and JSON-parse ONE corpus file. NEVER raises (FIX-D06).
+
+    Returns ``(payload, error)``:
+
+    * ``("…", None)`` — the file was read and parsed; ``payload`` is whatever
+      JSON it held (a dict, list, number…; validity is a SEPARATE question
+      answered by :func:`is_valid_result` / :func:`parse_result`);
+    * ``(None, "<reason>")`` — the file could not be read or parsed. The
+      reason is a short human-readable string naming the failure class
+      (``unreadable`` / ``not-json`` / ``not-utf8``), never a traceback.
+
+    Callers must treat a non-``None`` error as "skip this file" (or, for the
+    cleanup path, "this file is corrupt") — they must never re-raise it, which
+    is exactly what made three readers disagree before this function existed.
+    """
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            raw = handle.read()
+    except UnicodeDecodeError:
+        # Checked BEFORE the generic tuple below: UnicodeDecodeError IS a
+        # ValueError, so an ordering mistake would mislabel a decode failure as
+        # a JSON syntax error (caught by the first test run of this function).
+        return None, "not-utf8"
+    except CORPUS_READ_ERRORS:
+        # PermissionError, FileNotFoundError, IsADirectoryError, …
+        return None, "unreadable"
+    try:
+        return json.loads(raw), None
+    except ValueError:
+        # json.JSONDecodeError is a ValueError.
+        return None, "not-json"
+
+
+def iter_result_files(directory: str) -> list[str]:
+    """Sorted ``*.json`` filenames in ``directory``; ``[]`` if it is absent.
+
+    A READ path never creates the directory (FIX-CORPUS-ISOLATION) and never
+    raises on an unreadable one — a missing corpus is simply empty.
+    """
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        return []
+    return sorted(n for n in names if n.endswith(".json"))
+
+
+def scan_results(
+    directory: str | None = None,
+) -> tuple[list[dict], list[tuple[str, str]]]:
+    """One pass over the corpus: ``(valid_records, [(filename, error), …])``.
+
+    THE shared raw-dict reader. ``core.benchmark._get_all_valid_scores`` calls
+    this instead of re-implementing the walk, so the file set, the error
+    contract and the validity test are literally the same code for every
+    consumer. (The destructive path deliberately does NOT use it: it needs the
+    per-FILE classification ``ResultIndex`` produces, so that the count the UI
+    shows and the set it deletes are the same list.)
+
+    ``valid_records`` keeps the historical raw-dict shape (nested ``system``)
+    that ``core.benchmark`` and ``core.analytics_engine`` consume; it is
+    filtered by :func:`is_valid_result`, the documented mirror of the old
+    inline presence check.
+    """
+    target = directory if directory is not None else BENCHMARK_DIR
+    records: list[dict] = []
+    failures: list[tuple[str, str]] = []
+    for name in iter_result_files(target):
+        payload, error = read_result_file(os.path.join(target, name))
+        if error is not None:
+            failures.append((name, error))
+            continue
+        if is_valid_result(payload):
+            records.append(payload)
+        else:
+            failures.append((name, "invalid-record"))
+    return records, failures
+
+
+# ---------------------------------------------------------------------------
 # collection queries (replace every hand-rolled UI loop)
 # ---------------------------------------------------------------------------
 
@@ -556,6 +692,39 @@ class _CacheSlot:
     corrupt: bool
 
 
+@dataclass(frozen=True)
+class ProblemFile:
+    """A corpus file that is NOT a usable result, with the reason why.
+
+    FIX-D24(b): this is the SINGLE classification the destructive cleanup acts
+    on. Before this existed, ``ResultIndex`` marked a record "invalid" when
+    :func:`parse_result` returned ``None`` (e.g. ``ops_per_second`` is a
+    non-numeric string) while ``core.benchmark.cleanup_invalid_scores`` used a
+    weaker PRESENCE-only check and left that file on disk — so the modal said
+    "Found N" and the action deleted M. Both sides now read the same list.
+
+    Attributes:
+        path: absolute path of the file.
+        name: basename (what the UI reports).
+        reason: ``"corrupt"`` (unreadable/undecodable) or ``"invalid"`` (read,
+            but the record does not satisfy the result contract).
+        is_result_file: True when the name matches ``results_*.json`` — i.e.
+            the file is one this package could have written, and is therefore
+            an eligible DELETION target. ``False`` means "not ours": the file
+            is reported but NEVER deleted (FIX-D24(a)).
+    """
+
+    path: str
+    name: str
+    reason: str
+    is_result_file: bool
+
+    @property
+    def deletable(self) -> bool:
+        """True iff cleanup may remove this file."""
+        return self.is_result_file
+
+
 class ResultIndex:
     """Thread-safe, mtime-keyed index of parsed benchmark results.
 
@@ -572,6 +741,7 @@ class ResultIndex:
         self._results: list[BenchmarkResult] = []
         self._invalid = 0
         self._corrupt = 0
+        self._problems: list[ProblemFile] = []
 
     @property
     def directory(self) -> str:
@@ -594,6 +764,7 @@ class ResultIndex:
             results: list[BenchmarkResult] = []
             invalid = 0
             corrupt = 0
+            problems: list[ProblemFile] = []
             seen: set[str] = set()
 
             for name in names:
@@ -604,6 +775,10 @@ class ResultIndex:
                     stat = os.stat(path)
                 except OSError:
                     corrupt += 1
+                    problems.append(
+                        ProblemFile(path, name, "corrupt",
+                                    is_result_file_name(name))
+                    )
                     self._slots.pop(path, None)
                     continue
                 seen.add(path)
@@ -617,8 +792,16 @@ class ResultIndex:
                     self._slots[path] = slot
                 if slot.corrupt:
                     corrupt += 1
+                    problems.append(
+                        ProblemFile(path, name, "corrupt",
+                                    is_result_file_name(name))
+                    )
                 elif slot.result is None:
                     invalid += 1
+                    problems.append(
+                        ProblemFile(path, name, "invalid",
+                                    is_result_file_name(name))
+                    )
                 else:
                     results.append(slot.result)
 
@@ -629,23 +812,41 @@ class ResultIndex:
             self._results = results
             self._invalid = invalid
             self._corrupt = corrupt
+            self._problems = problems
             return len(results)
 
     @staticmethod
     def _load_slot(path: str, stat: os.stat_result) -> _CacheSlot:
-        try:
-            with open(path, "r", encoding="utf-8") as handle:
-                raw = json.load(handle)
-        except (OSError, ValueError, UnicodeDecodeError):
-            # ValueError covers json.JSONDecodeError.
+        # FIX-D06: routed through THE corpus reader, so this index and
+        # core.benchmark's readers cannot disagree about what is readable.
+        payload, error = read_result_file(path)
+        if error is not None:
             return _CacheSlot(stat.st_mtime, stat.st_size, None, True)
-        result = parse_result(raw)
+        result = parse_result(payload)
         return _CacheSlot(stat.st_mtime, stat.st_size, result, False)
 
     def all(self) -> list[BenchmarkResult]:
         """Snapshot of valid results from the last ``refresh()``."""
         with self._lock:
             return list(self._results)
+
+    def problems(self) -> list[ProblemFile]:
+        """Every non-usable file from the last ``refresh()``, with its reason.
+
+        ``len(problems()) == counts().invalid + counts().corrupt`` by
+        construction — both are computed in the same pass, so a UI count can
+        never disagree with the set a destructive action acts on (FIX-D24(b)).
+        """
+        with self._lock:
+            return list(self._problems)
+
+    def deletable_problems(self) -> list[ProblemFile]:
+        """The subset of :meth:`problems` that cleanup may delete.
+
+        Restricted to ``results_*.json`` (FIX-D24(a)): a file this package
+        never wrote is the user's own data and is reported but never removed.
+        """
+        return [p for p in self.problems() if p.deletable]
 
     def counts(self) -> ResultCounts:
         """Snapshot counts; ``last_timestamp`` is the newest well-formed one."""
