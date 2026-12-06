@@ -15,7 +15,13 @@ import math
 import threading
 import queue
 import warnings
-from core.power import PowerPlanManager
+
+# NOTE (R-16/C5): the former `from core.power import PowerPlanManager` import
+# was DEAD — nothing in the run path used it, and wiring a power plan into
+# measured runs would change benchmark behaviour (plan §10: math untouched).
+# PowerPlanManager remains a tested core-library utility (core/power.py,
+# tests/test_power_management.py); the Settings screen discloses GameMode
+# availability instead of implying the run path uses it.
 
 # Module-level logger for structured logging
 logger = logging.getLogger(__name__)

@@ -253,3 +253,49 @@ class TestDeadPatternsStayDead:
     def test_no_infinite_mode_branch(self):
         """D16: the hardcoded is_infinite=False indeterminate branch is gone."""
         assert "is_infinite=True" not in BENCHMARK_SOURCE
+
+class TestCompletionBell:
+    """R-16: the Settings 'sound' switch finally has a REAL consumer.
+
+    Until R-16 the switch persisted a preference for a feature that did not
+    exist (the §7.2 honesty gap: "terminal bell on completion" was advertised
+    with no bell). ``App.bell()`` existence was runtime-verified before use
+    (work/scratch/probe_r15_r16_api.log P1); these pilots prove the bell
+    rings EXACTLY when the stored preference is on — and never when off.
+    """
+
+    async def _run_single_to_completion(self, monkeypatch, tmp_path, *, sound):
+        from core.config import ConfigManager
+
+        from conftest import wowfactor_app
+        from ui.settings_keys import SOUND_SETTING_KEY
+        from ui.screens.benchmark import BenchmarkScreen
+
+        config = ConfigManager(config_dir=str(tmp_path / "cfg"))
+        config.set_setting(SOUND_SETTING_KEY, sound)
+        app = wowfactor_app(config=config)
+
+        rings: list[int] = []
+        # Instance-level shadow of App.bell (verified to exist, P1) — the
+        # pilot records the ring instead of emitting a real terminal bell.
+        monkeypatch.setattr(app, "bell", lambda: rings.append(1))
+        _stubbing_execute(monkeypatch)  # canned result; no real workload
+
+        async with pilot_app(app=app, screen=BenchmarkScreen()) as pilot:
+            screen = pilot.app.screen
+            screen.action_start_benchmark()
+            await pause_until(pilot, lambda: not screen._run_active)
+            await pilot.pause()
+        return rings
+
+    async def test_bell_rings_when_sound_setting_on(self, monkeypatch, tmp_path):
+        rings = await self._run_single_to_completion(
+            monkeypatch, tmp_path, sound=True
+        )
+        assert rings, "completion fired but the bell never rang (sound=on)"
+
+    async def test_no_bell_when_sound_setting_off(self, monkeypatch, tmp_path):
+        rings = await self._run_single_to_completion(
+            monkeypatch, tmp_path, sound=False
+        )
+        assert rings == [], "bell rang with sound=off — the switch is a lie"

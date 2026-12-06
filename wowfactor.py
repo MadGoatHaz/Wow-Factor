@@ -13,13 +13,37 @@ VENV_DIR = ".venv"
 REQUIREMENTS_FILE = "requirements.txt"
 LOG_DIR = "logs"
 LOG_FILE = os.path.join(LOG_DIR, "wowfactor.log")
+# D18 fix (R-16): the textual pin MATCHES what the app verifies — ui/app.py
+# warns unless the installed version starts with "8.". The old ">=0.60.0"
+# pin let pip install a version the app then warned about on every launch.
+# requirements.txt / pyproject.toml carry the same pin (single contract).
 REQUIRED_PACKAGES = [
-    "textual>=0.60.0",
+    "textual>=8.0,<9.0",
     "psutil>=5.9.0",
     "py-cpuinfo>=9.0.0",
     "textual-plotext>=0.6.0",
     "plotext>=5.0.0",
 ]
+
+
+def _ensure_requirements_file() -> None:
+    """D18 fix (R-16): NEVER overwrite requirements.txt on every launch.
+
+    The old launcher rewrote the file from this hardcoded list on EVERY
+    launch — clobbering local edits and dirtying the repo on each run. The
+    file is now the user-visible dependency contract: create it ONLY when it
+    is missing; otherwise install from the file that exists.
+    """
+    if os.path.exists(REQUIREMENTS_FILE):
+        logging.info("Using existing %s.", REQUIREMENTS_FILE)
+        return
+    logging.info(
+        "%s missing — creating it from the launcher's REQUIRED_PACKAGES.",
+        REQUIREMENTS_FILE,
+    )
+    with open(REQUIREMENTS_FILE, "w") as f:
+        for pkg in REQUIRED_PACKAGES:
+            f.write(f"{pkg}\n")
 
 
 def _setup_launcher_logging() -> None:
@@ -42,10 +66,8 @@ def check_and_setup_venv_and_launch() -> None:
     """Ensure a virtual environment exists and launch the TUI inside it."""
     _setup_launcher_logging()
 
-    # Ensure requirements.txt is up-to-date for setup
-    with open(REQUIREMENTS_FILE, "w") as f:
-        for pkg in REQUIRED_PACKAGES:
-            f.write(f"{pkg}\n")
+    # D18 fix: create requirements.txt ONLY when missing (never clobber).
+    _ensure_requirements_file()
 
     venv_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), VENV_DIR)
     venv_python_executable = os.path.join(venv_path, "Scripts", "python.exe") if platform.system() == "Windows" else os.path.join(venv_path, "bin", "python")

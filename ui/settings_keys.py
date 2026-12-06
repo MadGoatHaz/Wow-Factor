@@ -24,6 +24,27 @@ REDUCED_MOTION_SETTING_KEY = "reduced_motion"
 CRT_OVERLAY_SETTING_KEY = "crt_overlay"
 CEREMONY_SETTING_KEY = "ceremony"
 SOUND_SETTING_KEY = "sound"
+
+#: Env override (promised by the Settings screen label since R-12): when
+#: ``WOWFACTOR_NO_CEREMONY`` is set to a truthy value, the effective ceremony
+#: preference is OFF regardless of the stored setting. Resolved by
+#: ``ui.app.WowFactorTUI.ceremony_enabled`` (the real consumer of this var —
+#: the label was a lie until R-16 wired it).
+CEREMONY_ENV_VAR = "WOWFACTOR_NO_CEREMONY"
+
+#: Truthy values honoured for the ceremony env override.
+_CEREMONY_TRUTHY = frozenset({"1", "true", "yes", "on"})
+
+
+def ceremony_env_forced_off() -> bool:
+    """True when ``WOWFACTOR_NO_CEREMONY`` is set to a truthy value.
+
+    Lives here (not in ``ui.app``) so screens and tests can consult the env
+    override without importing the app module.
+    """
+    import os
+
+    return os.environ.get(CEREMONY_ENV_VAR, "").strip().lower() in _CEREMONY_TRUTHY
 MOTION_SETTING_DEFAULTS: dict[str, bool] = {
     REDUCED_MOTION_SETTING_KEY: False,
     CRT_OVERLAY_SETTING_KEY: False,

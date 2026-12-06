@@ -15,7 +15,13 @@ The validate_profile() function accepts either format.
 from typing import Any, Dict, List, Tuple
 
 
-# Predefined set of valid algorithm identifiers
+# Predefined set of valid algorithm identifiers.
+#
+# HONESTY NOTE (R-15, plan §7.1): this vocabulary is for SCHEMA VALIDATION
+# of historical/external profile files ONLY. ``core/benchmark.py`` implements
+# exactly one workload — a mixed float/int/bit arithmetic loop (see
+# ``core/capabilities.py::IMPLEMENTED_WORKLOADS``). The UI never surfaces
+# this set as a selectable capability, and no algorithm selector exists.
 VALID_ALGORITHMS: frozenset = frozenset({
     "mips",
     "fft",

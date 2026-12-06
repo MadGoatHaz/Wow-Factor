@@ -26,6 +26,7 @@ from core.config import ConfigManager
 from ui.screens.confirmation import ConfirmModal
 from ui.screens.settings import SettingsScreen
 from ui.settings_keys import (
+    CEREMONY_ENV_VAR,
     CEREMONY_SETTING_KEY,
     CRT_OVERLAY_SETTING_KEY,
     REDUCED_MOTION_SETTING_KEY,
@@ -204,3 +205,45 @@ class TestDataSection:
                 screen.query_one("#export_dir_display", Static).content
             )
             assert EXPORT_DIR in display
+
+
+class TestCeremonyPreference:
+    """R-16: WOWFACTOR_NO_CEREMONY=1 is HONORED, not just advertised.
+
+    The Settings label promised the env var since R-12 but nothing read it —
+    a §7.2 honesty gap. ``app.ceremony_enabled`` is now the real resolution
+    point: the env override forces OFF regardless of the stored setting, and
+    it is read LIVE (no restart needed).
+    """
+
+    def test_env_override_forces_ceremony_off(self, tmp_path, monkeypatch):
+        config = ConfigManager(config_dir=str(tmp_path / "cfg"))
+        config.set_setting(CEREMONY_SETTING_KEY, True)
+        app = wowfactor_app(config=config)
+        # Baseline: the stored setting is on and no env override -> enabled.
+        monkeypatch.delenv(CEREMONY_ENV_VAR, raising=False)
+        assert app.ceremony_enabled is True
+        # The env override forces OFF, live, without touching the store.
+        monkeypatch.setenv(CEREMONY_ENV_VAR, "1")
+        assert app.ceremony_enabled is False
+        assert config.get_setting(CEREMONY_SETTING_KEY) is True  # store untouched
+
+    def test_env_unset_uses_the_stored_setting(self, tmp_path, monkeypatch):
+        monkeypatch.delenv(CEREMONY_ENV_VAR, raising=False)
+        config = ConfigManager(config_dir=str(tmp_path / "cfg"))
+        config.set_setting(CEREMONY_SETTING_KEY, True)
+        app = wowfactor_app(config=config)
+        assert app.ceremony_enabled is True
+        config.set_setting(CEREMONY_SETTING_KEY, False)
+        assert app.ceremony_enabled is False  # live re-read, not cached
+
+    def test_truthy_env_values(self, tmp_path, monkeypatch):
+        config = ConfigManager(config_dir=str(tmp_path / "cfg"))
+        config.set_setting(CEREMONY_SETTING_KEY, True)
+        app = wowfactor_app(config=config)
+        for truthy in ("1", "true", "TRUE", "yes", "on"):
+            monkeypatch.setenv(CEREMONY_ENV_VAR, truthy)
+            assert app.ceremony_enabled is False, truthy
+        for falsy in ("0", "false", "no", ""):
+            monkeypatch.setenv(CEREMONY_ENV_VAR, falsy)
+            assert app.ceremony_enabled is True, falsy

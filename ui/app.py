@@ -19,6 +19,7 @@ from textual.app import App
 # import the app module; re-exported here because tests import them from ui.app.
 from ui.settings_keys import (  # noqa: F401  (re-export)
     ACTIVE_PROFILE_SETTING_KEY,
+    CEREMONY_ENV_VAR,
     CEREMONY_SETTING_KEY,
     CRT_OVERLAY_SETTING_KEY,
     MOTION_SETTING_DEFAULTS,
@@ -26,6 +27,7 @@ from ui.settings_keys import (  # noqa: F401  (re-export)
     SOUND_SETTING_KEY,
     THEME_ENV_VAR,
     THEME_SETTING_KEY,
+    ceremony_env_forced_off,
 )
 
 # Import theme system and layout utilities
@@ -136,6 +138,23 @@ class WowFactorTUI(App):
         """
         return bool(
             self.config_manager.get_setting(REDUCED_MOTION_SETTING_KEY, False)
+        )
+
+    @property
+    def ceremony_enabled(self) -> bool:
+        """Effective ceremony preference (R-16).
+
+        ``WOWFACTOR_NO_CEREMONY`` set to a truthy value forces OFF regardless
+        of the stored setting — the Settings screen label has promised this
+        since R-12; this property is the real resolution point (tested in
+        ``tests/test_settings_screen.py::TestCeremonyPreference``). Read live
+        so the env var and the Settings switch both take effect without a
+        restart.
+        """
+        if ceremony_env_forced_off():
+            return False
+        return bool(
+            self.config_manager.get_setting(CEREMONY_SETTING_KEY, False)
         )
 
     def get_theme_variable_defaults(self) -> dict[str, str]:

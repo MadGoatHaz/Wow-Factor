@@ -1,8 +1,9 @@
 """
 Screen modules for WowFactor UI.
 
-This package contains extracted screen classes that provide modular
-dependency injection via the ScreenWithServices mixin.
+This package contains the consolidated screen classes (8 screens + 2 modals).
+ScreenWithServices is the shared mixin providing NavigationManager access;
+its historical dead DI surface was deleted in R-16 (audit D15 / C5).
 
 R-04..R-13 (plan §3.1/§3.2): the consolidated screen set — 8 screens + 2
 modals. The pre-revamp screens (RunSingle/RunBatch, ViewBest/ViewAll,

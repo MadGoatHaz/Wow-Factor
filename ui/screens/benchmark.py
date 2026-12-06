@@ -64,7 +64,7 @@ from ui.messages import (
     BenchmarkProgress,
     CooldownMessage,
 )
-from ui.settings_keys import ACTIVE_PROFILE_SETTING_KEY
+from ui.settings_keys import ACTIVE_PROFILE_SETTING_KEY, SOUND_SETTING_KEY
 from ui.shared import app_gradient_ramp, colorize_text_gradient, WowFactorHeader
 
 from .base_screen import BaseScreen
@@ -361,6 +361,21 @@ class BenchmarkScreen(BaseScreen):
             return None
         return cooldown
 
+    def _ring_completion_bell(self) -> None:
+        """Settings 'sound' — terminal bell on completion (plan §4.7, R-16).
+
+        The ``sound`` switch had NO consumer until R-16 (it persisted a
+        preference for a feature that did not exist — the §7.2 honesty gap).
+        It now rings the terminal bell exactly when the stored preference is
+        on. ``App.bell()`` existence was runtime-verified before use
+        (work/scratch/probe_r15_r16_api.log P1).
+        """
+        config = getattr(self.app, "config_manager", None)
+        if config is None:
+            from core.config import config_manager as config  # type: ignore[no-redef]
+        if config.get_setting(SOUND_SETTING_KEY, False):
+            self.app.bell()
+
     # ----------------------------------------------------------------- stop
 
     def action_stop_benchmark(self) -> None:
@@ -553,6 +568,7 @@ class BenchmarkScreen(BaseScreen):
             f"Benchmark complete: {format_large_number(result.ops_per_second)} ops/sec",
             severity="success",
         )
+        self._ring_completion_bell()
         status.update("Complete.")
         summary.update(
             f"✔ RUN COMPLETE\n"
@@ -665,6 +681,7 @@ class BenchmarkScreen(BaseScreen):
                 f"{format_large_number(avg_ops)} ops/sec average.",
                 severity="success",
             )
+            self._ring_completion_bell()
         else:
             status.update("Completed with no recorded runs.")
             self.app.notify("Batch produced no valid results.", severity="error")

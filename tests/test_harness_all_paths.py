@@ -584,6 +584,22 @@ class TestCoreLoggingConfig:
 # ============================================================
 # SECTION 2: Screen Exhaustive Tests
 # ============================================================
+# R-16 (§8.3 burn-down): the ``inspect.getsource`` assertions that lived in
+# these classes are DELETED — they passed on broken code and failed on good
+# refactors. Their behaviour equivalents already live in the pilot-driven
+# files and are NOT duplicated here:
+#   * compose yields widgets / screens mount  -> test_i5_footer.py (mounts
+#     all 8 screens), test_pilot_harness.py, test_reachability.py;
+#   * mode-toggle radios, worker deferral, stop-event threading, progress
+#     totals, cooldown interruptibility                     -> test_i4_progress_bars.py;
+#   * verdict banner names the winner with a glyph          -> test_i3_compare_cpu_dropdown.py;
+#   * tab ids are explicit + populate                       -> test_charts_ui.py;
+#   * search/pagination/export/mode behaviour               -> test_scores_screen.py,
+#     test_pagination.py, test_result_consumption.py, test_app_comprehensive.py.
+# What stays below is structural (instantiation, BINDINGS vocabulary, dead
+# surfaces staying dead) — facts a source grep could never prove either way.
+
+
 class TestScreenMainMenu:
     """Exhaustive MainMenuScreen tests."""
 
@@ -591,15 +607,6 @@ class TestScreenMainMenu:
         from ui.screens.main_menu import MainMenuScreen
         screen = MainMenuScreen()
         assert screen is not None
-
-    def test_compose_defined(self):
-        """Verify compose() method exists and yields widgets."""
-        from ui.screens.main_menu import MainMenuScreen
-        screen = MainMenuScreen()
-        assert hasattr(screen, "compose")
-        import inspect
-        source = inspect.getsource(screen.compose)
-        assert "yield" in source
 
     def test_bindings_exist(self):
         from ui.screens.main_menu import MainMenuScreen
@@ -624,12 +631,6 @@ class TestScreenBenchmark:
         screen = BenchmarkScreen()
         assert screen is not None
 
-    def test_compose_defined(self):
-        from ui.screens.benchmark import BenchmarkScreen
-        import inspect
-        source = inspect.getsource(BenchmarkScreen.compose)
-        assert "yield" in source
-
     def test_bindings_exist(self):
         from ui.screens.benchmark import BenchmarkScreen
         keys = {b[0] if isinstance(b, tuple) else b.key
@@ -644,39 +645,10 @@ class TestScreenBenchmark:
         assert callable(screen._single_worker)
         assert callable(screen._batch_worker)
 
-    def test_start_defers_worker_in_lambda(self):
-        """run_worker must receive a deferred callable, not an executed result."""
-        from ui.screens.benchmark import BenchmarkScreen
-        import inspect
-        source = inspect.getsource(BenchmarkScreen.action_start_benchmark)
-        assert "lambda" in source or "self._single_worker" in source
-
     def test_uses_core_execute_single_benchmark_run(self):
         """The screen uses the core benchmark function directly (no proxy)."""
         import ui.screens.benchmark as benchmark_mod
         assert hasattr(benchmark_mod, 'execute_single_benchmark_run')
-
-    def test_stop_passes_cooperative_event_to_core(self):
-        """R-10/B-05: the stop event is threaded into the core call."""
-        from ui.screens.benchmark import BenchmarkScreen
-        import inspect
-        source = inspect.getsource(BenchmarkScreen._single_worker)
-        assert "stop_event=" in source
-
-    def test_mode_toggle_widgets_exist(self):
-        from ui.screens.benchmark import BenchmarkScreen
-        import inspect
-        source = inspect.getsource(BenchmarkScreen.compose)
-        assert 'id="mode_single"' in source
-        assert 'id="mode_batch"' in source
-
-    def test_no_infinite_branch(self):
-        """D16: the hardcoded is_infinite indeterminate branch is deleted."""
-        import ui.screens.benchmark as benchmark_mod
-        source = inspect.getsource(benchmark_mod) if False else None
-        import pathlib
-        text = pathlib.Path(benchmark_mod.__file__).read_text(encoding="utf-8")
-        assert "is_infinite=True" not in text
 
 
 class TestScreenScores:
@@ -686,12 +658,6 @@ class TestScreenScores:
         from ui.screens.scores import ScoresScreen
         screen = ScoresScreen()
         assert screen is not None
-
-    def test_compose_defined(self):
-        from ui.screens.scores import ScoresScreen
-        import inspect
-        source = inspect.getsource(ScoresScreen.compose)
-        assert "yield" in source
 
     def test_bindings_exist(self):
         from ui.screens.scores import ScoresScreen
@@ -734,12 +700,6 @@ class TestScreenCompareCPU:
         screen = CompareCPUScreen()
         assert screen is not None
 
-    def test_compose_defined(self):
-        from ui.screens.views.charts import CompareCPUScreen
-        import inspect
-        source = inspect.getsource(CompareCPUScreen.compose)
-        assert "yield" in source
-
     def test_bindings_exist(self):
         from ui.screens.views.charts import CompareCPUScreen
         keys = {b[0] if isinstance(b, tuple) else b.key
@@ -755,12 +715,6 @@ class TestScreenCompareCPU:
         from ui.screens.views.charts import CompareCPUScreen
         assert not hasattr(CompareCPUScreen, 'export_to_csv')
 
-    def test_verdict_banner_widget_exists(self):
-        from ui.screens.views.charts import CompareCPUScreen
-        import inspect
-        source = inspect.getsource(CompareCPUScreen.compose)
-        assert 'id="verdict_banner"' in source
-
     def test_calc_stats_is_typed_and_empty_safe(self):
         from ui.screens.views.charts import CompareCPUScreen
         stats = CompareCPUScreen._calc_stats([])
@@ -775,25 +729,11 @@ class TestScreenInsights:
         screen = InsightsScreen()
         assert screen is not None
 
-    def test_compose_defined(self):
-        from ui.screens.analytics import InsightsScreen
-        import inspect
-        source = inspect.getsource(InsightsScreen.compose)
-        assert "yield" in source
-
     def test_bindings_exist(self):
         from ui.screens.analytics import InsightsScreen
         keys = {b[0] if isinstance(b, tuple) else b.key
                 for b in InsightsScreen.BINDINGS}
         assert {"1", "2", "3"} <= keys
-
-    def test_tab_ids_are_explicit(self):
-        """V9/D12: the tab panes carry real ids in compose."""
-        from ui.screens.analytics import InsightsScreen
-        import inspect
-        source = inspect.getsource(InsightsScreen.compose)
-        for tab_id in ('id="tab-distribution"', 'id="tab-trend"', 'id="tab-stats"'):
-            assert tab_id in source
 
     def test_convert_timestamp_helper(self):
         from ui.screens.analytics import convert_timestamp_to_unix

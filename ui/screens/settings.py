@@ -5,24 +5,36 @@ the ``WOWFACTOR_THEME`` env var (audit D24: "3 themes shipped, 1 reachable").
 This screen makes all three reachable in-app:
 
 * Appearance — theme ``RadioSet``; switching LIVE-applies ``app.theme``
-  (runtime-verified, audit V16) and persists via ``ConfigManager.set_setting``
-  so ``_resolve_theme_name``'s persisted-setting branch is live, not dead;
-* Motion — ``reduced_motion`` / ``crt_overlay`` switches (the contract keys
-  ``ui.app`` already defines; screens consult ``app.reduced_motion``);
-* Audio / Ceremony — ``sound`` / ``ceremony`` switches (all default OFF);
-* Data — valid/invalid/corrupt counts from the typed ``ResultIndex``,
-  ``Clear Invalid Scores`` through the generic ``ConfirmModal`` (the real
-  ``cleanup_invalid_scores()`` now runs and reports the real count — audit
-  D1), and the export directory.
+  (runtime-verified, audit V16 + work/scratch/probe_r15_r16_api.log P2) and
+  persists via ``ConfigManager.set_setting`` so ``_resolve_theme_name``'s
+  persisted-setting branch is live, not dead;
+* Motion / Audio / Ceremony — ``reduced_motion`` / ``crt_overlay`` / ``sound``
+  / ``ceremony`` switches. All four PERSIST real settings through the JSON
+  store (contract keys in ``ui.settings_keys``). ``sound`` has a real
+  consumer (the completion bell in ``ui/screens/benchmark.py``);
+  ``ceremony`` resolves through ``app.ceremony_enabled``, which honours
+  ``WOWFACTOR_NO_CEREMONY=1``; ``reduced_motion``/``crt_overlay`` are
+  stored forward-declared preferences — no animated overlay ships yet, and
+  the labels say so (honesty rule §7.2: never advertise what cannot run);
+* Data — valid/invalid/corrupt counts from the typed ``ResultIndex``, the
+  engine ``capability_summary()`` rendered VERBATIM (R-15: the app states
+  plainly that it runs ONE workload, not the 22 schema algorithms), GameMode
+  availability, ``Clear Invalid Scores`` through the generic ``ConfirmModal``
+  (the real ``cleanup_invalid_scores()`` now runs and reports the real count
+  — audit D1), and the export directory.
 """
 
 from __future__ import annotations
+
+import platform
+import shutil
 
 from textual import on
 from textual.app import ComposeResult
 from textual.containers import Horizontal, VerticalScroll
 from textual.widgets import Button, Footer, RadioButton, RadioSet, Static, Switch
 
+from core.capabilities import capability_summary
 from core.exporters import EXPORT_DIR
 from core.results import get_index
 
@@ -46,6 +58,22 @@ _THEME_RADIO_IDS = {
     "theme_classic": "classic",
 }
 _THEME_ID_BY_NAME = {v: k for k, v in _THEME_RADIO_IDS.items()}
+
+
+def _gamemode_status() -> str:
+    """Honest GameMode availability for the DATA section (R-16).
+
+    Resolves the ``core/system_deps.check_gamemode`` dependency as a static
+    fact. Deliberately does NOT claim the run path uses it: the dead
+    ``PowerPlanManager`` import in ``core/benchmark.py`` was removed in R-16
+    (C5), and wiring a power plan into measured runs would change benchmark
+    behaviour (plan §10).
+    """
+    if platform.system() != "Linux":
+        return "n/a (Linux-only)"
+    if shutil.which("gamemoded"):
+        return "available (gamemoded detected)"
+    return "not installed (optional)"
 
 
 class SettingsScreen(BaseScreen):
@@ -114,14 +142,23 @@ class SettingsScreen(BaseScreen):
                 value=switch_values["switch_reduced_motion"],
                 id="switch_reduced_motion",
             )
-            yield Static("Reduced motion — disables visual pulses and overlays",
-                         classes="form-label")
+            # Honest labels (R-16, §7.2): these two store forward-declared
+            # preferences — no animated overlay ships yet, so the labels must
+            # not promise runtime effects that do not exist.
+            yield Static(
+                "Reduced motion — stored preference "
+                "(no motion effects ship yet)",
+                classes="form-label",
+            )
             yield Switch(
                 value=switch_values["switch_crt_overlay"],
                 id="switch_crt_overlay",
             )
-            yield Static("CRT scanline overlay (auto-hides on small terminals)",
-                         classes="form-label")
+            yield Static(
+                "CRT scanline overlay — stored preference "
+                "(no overlay widget ships yet)",
+                classes="form-label",
+            )
 
             yield Static("AUDIO", classes="section-title")
             yield Switch(
@@ -133,11 +170,21 @@ class SettingsScreen(BaseScreen):
             yield Switch(
                 value=switch_values["switch_ceremony"], id="switch_ceremony"
             )
-            yield Static("Completion ceremony (also honored by WOWFACTOR_NO_CEREMONY=1)",
-                         classes="form-label")
+            yield Static(
+                "Ceremony — stored preference; WOWFACTOR_NO_CEREMONY=1 "
+                "forces off (app.ceremony_enabled)",
+                classes="form-label",
+            )
 
             yield Static("DATA", classes="section-title")
             yield Static("SCANNING…", id="data_counts")
+            # R-15 (plan §7.1): the engine states plainly what it can run —
+            # ONE workload, not the 22 schema algorithms. Rendered verbatim
+            # from core.capabilities.capability_summary(); never a selector.
+            yield Static(capability_summary(), id="capability_display",
+                         classes="form-label")
+            yield Static(f"GameMode: {_gamemode_status()}",
+                         id="gamemode_display", classes="form-label")
             yield Static(f"Export directory: {EXPORT_DIR}/", id="export_dir_display",
                          classes="form-label")
             yield Button("Clear Invalid Scores", id="clear_invalid_btn", variant="error")

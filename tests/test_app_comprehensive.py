@@ -306,13 +306,41 @@ class TestDataExport:
         from core.exporters import export_results
         assert callable(export_results)
 
-    def test_screen_export_goes_through_core(self):
-        """The scores screen's export calls core.exporters.export_results."""
-        import inspect
-        import ui.screens.scores as scores_module
-        source = inspect.getsource(scores_module)
-        assert "export_results" in source
-        assert "_write_json" not in source
+    async def test_screen_export_goes_through_core(
+        self, nested_results_corpus, tmp_path, monkeypatch
+    ):
+        """BEHAVIOUR (plan §8.3): the scores screen's export writes a real,
+        timestamped file through ``core.exporters.export_results``.
+
+        The old assertion grepped ``inspect.getsource(scores_module)`` — it
+        passed on broken code and failed on good refactors. This pilot drives
+        the real screen: load -> Export -> a file lands in the redirected
+        EXPORT_DIR with the core naming contract.
+        """
+        import core.exporters as exporters_module
+        from conftest import pause_until, pilot_app, wowfactor_app
+        from textual.widgets import DataTable
+        from ui.screens.scores import ScoresScreen
+
+        export_dir = tmp_path / "exports"
+        monkeypatch.setattr(exporters_module, "EXPORT_DIR", str(export_dir))
+
+        app = wowfactor_app()
+        async with pilot_app(app=app, screen=ScoresScreen()) as pilot:
+            screen = pilot.app.screen
+            await pause_until(
+                pilot,
+                lambda: screen.query_one("#scores_table", DataTable).row_count > 0,
+            )
+            screen.action_export()
+            # The export runs on a threaded worker; _exporting flips back in
+            # _export_done via call_from_thread.
+            await pause_until(pilot, lambda: not screen._exporting)
+            await pilot.pause()
+
+        written = sorted(export_dir.glob("best_scores_*.csv"))
+        assert len(written) == 1, f"expected one timestamped CSV, got {written}"
+        assert written[0].stat().st_size > 0
 
 
 # ============================================================================
@@ -537,10 +565,15 @@ class TestBaseScreen:
 
     def test_screen_with_services_mixin(self):
         from ui.screens.base_screen import ScreenWithServices
+        # R-16 (§8.1): the hasattr assertions on `services` / `get_service` /
+        # `has_service` are GONE — they enshrined the D15 dead DI surface
+        # (`from core import _registry` raised ImportError on every access;
+        # the core/services package was deleted with it). The live member is
+        # `navigation`, which every screen uses.
         assert hasattr(ScreenWithServices, 'navigation')
-        assert hasattr(ScreenWithServices, 'services')
-        assert hasattr(ScreenWithServices, 'get_service')
-        assert hasattr(ScreenWithServices, 'has_service')
+        assert not hasattr(ScreenWithServices, 'services')
+        assert not hasattr(ScreenWithServices, 'get_service')
+        assert not hasattr(ScreenWithServices, 'has_service')
 
 
 # ============================================================================

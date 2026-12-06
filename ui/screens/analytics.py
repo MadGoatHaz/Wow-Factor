@@ -19,6 +19,10 @@ Fixes landed here:
     style parser would reject (V19 / the ``[neon-green-rank]`` bug class);
   * the hand-rolled ``json.dump`` report to the CWD is deleted; reports go
     through ``AnalyticsExporter`` into ``data/exports/`` (R-07/R-08);
+  * R-16 (audit "computed but never shown"): the STATS tab now surfaces the
+    accuracy-grade engine analytics no screen consumed — ``detect_outliers``
+    (IQR), ``get_thread_efficiency``, ``get_improvement_percentage`` — as a
+    real ``DataTable`` (plan §4.5: wire the engine methods into Insights);
   * R-05: the disk read runs on a threaded worker with an inline skeleton.
 
 Data contract: charts read typed ``core.results`` accessors; statistics come
@@ -117,6 +121,14 @@ class InsightsScreen(BaseScreen):
                     yield DataTable(id="cpu_stats_table", zebra_stripes=True)
                     yield Static("Performance Trends", classes="section-title")
                     yield Static("", id="trend_sparklines")
+                    # R-16 (audit "computed but never shown"): the three
+                    # accuracy-grade AnalyticsEngine methods that were dead
+                    # weight — outlier detection (IQR), thread-scaling
+                    # efficiency, and first→last improvement per CPU — now
+                    # surface here as a real DataTable (plan §4.5: wire the
+                    # engine methods into Insights).
+                    yield Static("Reliability & Scaling", classes="section-title")
+                    yield DataTable(id="reliability_table", zebra_stripes=True)
             with Horizontal(classes="action-buttons compact-button"):
                 yield Button(
                     "Export Report", id="export_report_btn", variant="primary"
@@ -128,6 +140,7 @@ class InsightsScreen(BaseScreen):
         self.query_one("#app-header", WowFactorHeader).update_title("INSIGHTS")
         self.query_one("#dist_stats_table", DataTable).display = False
         self.query_one("#cpu_stats_table", DataTable).display = False
+        self.query_one("#reliability_table", DataTable).display = False
         # R-05: threaded worker + inline skeleton; no UI-thread scan, no overlay.
         self.run_worker(
             self._load_worker, thread=True, group="data_loading", exclusive=True
@@ -351,6 +364,72 @@ class InsightsScreen(BaseScreen):
             "\n".join(spark_lines) if spark_lines
             else "Insufficient data for trend analysis (need ≥2 runs per CPU)"
         )
+
+        # R-16 (audit "computed but never shown"): surface the accuracy-grade
+        # engine analytics that no screen consumed — outlier detection (IQR),
+        # thread-scaling efficiency, first→last improvement per CPU. All three
+        # read the nested typed dicts (BenchmarkResult.to_dict); probe P4
+        # (work/scratch/probe_r15_r16_api.log) verified the engine's input
+        # contract before use. Plain-text glyphs only — never Rich markup (V19).
+        reliability = self.query_one("#reliability_table", DataTable)
+        reliability.clear(columns=True)
+        reliability.add_column("Check", key="check")
+        reliability.add_column("Subject", key="subject")
+        reliability.add_column("Result", key="result")
+
+        # Outlier runs per CPU (engine.detect_outliers — needs ≥4 samples).
+        # CPUs below the sample floor get an explanatory row, never silence
+        # (§7.2: the table must not imply "no outliers" when it couldn't look).
+        for cpu_model, cpu_results in sorted(by_cpu_chrono.items()):
+            cpu_raw = [r.to_dict() for r in cpu_results]
+            if len(cpu_raw) < 4:
+                reliability.add_row(
+                    "Outliers (IQR)", cpu_model,
+                    f"needs ≥4 runs (has {len(cpu_raw)})",
+                )
+                continue
+            flagged = engine.detect_outliers(cpu_raw)
+            if flagged:
+                runs = ", ".join(f"#{i + 1}" for i in flagged)
+                reliability.add_row(
+                    "Outliers (IQR)", cpu_model,
+                    f"⚠ {len(flagged)} of {len(cpu_raw)} runs flagged ({runs})",
+                )
+            else:
+                reliability.add_row(
+                    "Outliers (IQR)", cpu_model,
+                    f"✔ none in {len(cpu_raw)} runs",
+                )
+
+        # Thread scaling (engine.get_thread_efficiency).
+        efficiency = engine.get_thread_efficiency(
+            [r.to_dict() for r in self._results]
+        )
+        for threads in sorted(efficiency):
+            info = efficiency[threads]
+            reliability.add_row(
+                "Thread scaling", f"{threads} thread(s)",
+                f"{info['efficiency_pct']:.1f}% efficiency · "
+                f"{info['speedup']:.2f}x speedup · "
+                f"avg {info['avg_ops']:,.0f} ops/sec",
+            )
+
+        # First→last improvement per CPU (engine.get_improvement_percentage).
+        improvements = engine.get_improvement_percentage(
+            [r.to_dict() for r in self._results]
+        )
+        for cpu_model, pct in sorted(improvements.items()):
+            glyph = "▲" if pct > 0 else ("▼" if pct < 0 else "─")
+            reliability.add_row(
+                "Improvement (first→last)", cpu_model, f"{glyph} {pct:+.1f}%",
+            )
+
+        if reliability.row_count == 0:
+            reliability.add_row(
+                "—", "—",
+                "Not enough data — outlier analysis needs ≥4 runs per CPU",
+            )
+        reliability.display = True
 
     # -------------------------------------------------------------- export
 
