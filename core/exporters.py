@@ -4,10 +4,56 @@
 import csv
 import json
 import logging
+import os
 from datetime import datetime, timezone
 from typing import List, Dict, Any, Tuple
 
 logger = logging.getLogger(__name__)
+
+#: R-07 (plan §6.2): exports ALWAYS go here — never the CWD. Created on demand.
+EXPORT_DIR = os.path.join("data", "exports")
+
+#: R-07: the four formats the old docstrings promised but the UI never exposed.
+EXPORT_FORMATS: Tuple[str, ...] = ("csv", "json", "xml", "yaml")
+
+
+def _exporters() -> Dict[str, Any]:
+    """Format -> exporter class. Resolved lazily: the exporter classes are
+    defined below this helper in the module."""
+    return {"csv": CsvExporter, "json": JsonExporter, "xml": XmlExporter, "yaml": YamlExporter}
+
+
+def export_results(
+    results: List[Dict[str, Any]],
+    fmt: str,
+    prefix: str,
+    dest_dir: str | None = None,
+    timestamp: str | None = None,
+) -> str:
+    """R-07: the ONE export path every screen calls (replaces DataExportMixin).
+
+    Writes ``<prefix>_<YYYYmmdd_HHMMSS>.<ext>`` into ``dest_dir`` (default
+    ``data/exports/`` — never the CWD) and returns the written path. Raises on
+    failure: callers surface the real exception, never ``except Exception:
+    pass`` (audit D23).
+
+    ``dest_dir`` resolves at CALL time (not def time) so tests can repoint
+    :data:`EXPORT_DIR`.
+    """
+    fmt = fmt.lower()
+    if fmt not in EXPORT_FORMATS:
+        raise ValueError(
+            f"Unknown export format {fmt!r}; expected one of {list(EXPORT_FORMATS)}"
+        )
+    if dest_dir is None:
+        dest_dir = EXPORT_DIR
+    if timestamp is None:
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    os.makedirs(dest_dir, exist_ok=True)
+    filename = os.path.join(dest_dir, f"{prefix}_{timestamp}.{fmt}")
+    _exporters()[fmt].export(results, filename)
+    logger.info("export_results wrote %d record(s) to %s", len(results), filename)
+    return filename
 
 
 def _sort_scores(scores: List[Dict[str, Any]]) -> List[Dict[str, Any]]:

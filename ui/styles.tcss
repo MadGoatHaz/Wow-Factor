@@ -31,9 +31,12 @@ Screen {
     color: $arc-title;
 }
 
-/* Pixel-art panel scaffolding (double-line arcade frames) */
+/* Pixel-art panel scaffolding (double-line arcade frames).
+   height: auto — the menu banner lives in a VerticalScroll now, and
+   Textual's Container default (1fr + overflow hidden) would squash it. */
 .pixel-border {
     border: $arc-panel-frame $arc-panel-color;
+    height: auto;
 }
 
 .neon-panel {
@@ -87,14 +90,10 @@ RadioButton:focus {
 
 /* ============================================
    SEARCH INPUTS
+   (R-09: the merged ScoresScreen's search box is sized by the
+   .scores-toolbar > Input rule — the old .search-input class died with
+   the split Best/All screens.)
    ============================================ */
-
-.search-input {
-    width: 100%;
-    padding: 2 4;
-    border: heavy $border-default;
-    margin-bottom: 4;
-}
 
 /* ============================================
    DATA TABLES
@@ -115,24 +114,10 @@ RadioButton:focus {
 }
 
 /* ============================================
-   PAGINATION CONTROLS
-   ============================================ */
-
-.pagination-container {
-    margin-top: 4;
-    padding: 2 4;
-    border: heavy $border-subtle;
-    background: $bg-card;
-}
-
-.pagination-info {
-    color: $text-secondary;
-    margin-bottom: 1;
-}
-
-.pagination-buttons {
-    width: 100%;
-}
+    PAGINATION CONTROLS
+    (R-09: the compact rules live with the .data-screen block below —
+    the merged ScoresScreen is the only consumer.)
+    ============================================ */
 
 /* ============================================
    ACTION BUTTONS
@@ -143,12 +128,15 @@ RadioButton:focus {
 }
 
 /* ============================================
-   CPU SELECTION AREA
-   ============================================ */
+    CPU SELECT DROPDOWN STYLES
+    ============================================ */
 
+/* Stacked rows inside the compare VerticalScroll — height: auto keeps the
+   Container from collapsing (Textual default 1fr + overflow hidden). */
 .cpu-selection {
     width: 100%;
     margin-bottom: 4;
+    height: auto;
 }
 
 /* ============================================
@@ -161,33 +149,35 @@ RadioButton:focus {
 }
 
 /* ============================================
-    CLEANUP SCREEN STYLES
-    ============================================ */
-
-.status-display {
-    padding: 1 2;
-    border: heavy $border-subtle;
-    margin-top: 4;
-    margin-bottom: 4;
-    background: $bg-card;
-}
-
-.cleanup-success {
-    border: heavy $color-success;
-}
-
-.cleanup-warning {
-    border: heavy $color-warning;
-}
-
-/* ============================================
     CPU SELECT DROPDOWN STYLES
     ============================================ */
 
 .cpu-select {
-    width: 50%;
+    width: 100%;
     min-width: 30;
     margin-bottom: 4;
+}
+
+/* Insights tabs (R-08): the TabbedContent must not expand past the terminal —
+   1fr inside .analytics-container leaves room for the action row below. */
+#insights_tabs {
+    height: 1fr;
+}
+
+#trend_tabs {
+    height: 1fr;
+}
+
+/* Compare screen (R-13) lives in a VerticalScroll: 1fr children collapse
+   there, so the table and bar chart get explicit heights. */
+#comparison_table {
+    height: auto;
+    margin-top: $space-1;
+    margin-bottom: $space-1;
+}
+
+#compare_bar_plot {
+    height: 12;
 }
 
 .Select--overlay {
@@ -229,39 +219,25 @@ RadioButton:focus {
    + 1ST/2ND/3RD ▮ glyphs. Never color-only (PLAN §2.6). */
 
 /* ============================================
-    PROFILE SELECTION STYLES
+    PROFILE STYLES (R-11: selection + creation merged into ProfilesScreen;
+    the old .profile-selection-container / ProfileCreationScreen rules died
+    with their screens — every rule below has a live consumer)
     ============================================ */
 
-.profile-selection-container {
-    align: center top;
-    padding: 2 4;
-}
-
-/* R-14: both live spellings (#profile-title on selection, #profile_title on
-   creation — the latter lost its rule when the screen's DEFAULT_CSS was
-   deleted) share one rule. */
-#profile-title,
 #profile_title {
     text-style: $font-weight-emphasis;
     margin-bottom: 2;
     color: $text-primary;
 }
 
-/* ============================================
-    PROFILE CREATION STYLES
-    (R-14: the screen's private DEFAULT_CSS — which hardcoded `color: red`
-    and shadowed these rules — is deleted; everything below is global now.)
-    ============================================ */
-
-ProfileCreationScreen {
-    align: center top;
-    padding: $space-1 $space-4;
-}
-
 #profile_form_container {
     width: 100%;
     max-width: 60;
     height: auto;
+    border: heavy $border-subtle;
+    background: $bg-card;
+    padding: $space-1 $space-2;
+    margin-top: $space-2;
 }
 
 #input_profile_name,
@@ -315,7 +291,7 @@ ProfileCreationScreen {
 }
 
 #save_profile_btn,
-#cancel_profile_btn {
+#cancel_form_btn {
     dock: right;
 }
 
@@ -366,16 +342,25 @@ Input {
     background: $bg-input;
 }
 
-/* ---- Main menu (the front door; was entirely unstyled) ---- */
+/* ---- Main menu (the front door; was entirely unstyled) ----
+   R-04..R-13: the menu is a VerticalScroll now (banner + 8 actions + rules
+   exceed 32 rows — the pre-revamp menu had the same latent overflow). NOTE:
+   no `align:` here — aligning a scroll container clamps its content to the
+   viewport (virtual_size == size) and breaks scrolling (measured at runtime).
+   Centering comes from .menu-banner's text-align + .menu-grid's max-width.
+   Textual's Container default is width/height 1fr + overflow hidden, so the
+   banner + grid containers inside the scroll get explicit `height: auto` —
+   without it the grid collapsed to 11 of its 51 content rows and clipped its
+   buttons (measured at runtime). */
 .main-menu-container {
     height: 100%;
-    align: center top;
     padding: 0 $space-2;
 }
 
 .menu-grid {
     width: 100%;
     max-width: 64;
+    height: auto;
 }
 
 .menu-banner {
@@ -389,11 +374,15 @@ Input {
     margin-bottom: $space-1;
 }
 
-#command_prompt {
-    color: $text-muted;
-    text-style: italic;
-    margin-top: $space-2;
+/* ---- Main menu status strip (R-04..R-13: replaces the deleted
+        #command_prompt "Awaiting command>" vestige with real data) ---- */
+#status_strip {
+    color: $text-secondary;
+    text-style: $font-weight-emphasis;
+    margin-top: $space-1;
+    margin-bottom: $space-2;
     content-align: center middle;
+    width: 100%;
 }
 
 /* ---- Benchmark screens ---- */
@@ -420,9 +409,10 @@ Input {
     margin-top: $space-2;
 }
 
-/* ---- Analytics / trends ---- */
-.analytics-container,
-.trends-container {
+/* ---- Insights (R-08: Analytics + Trends merged into InsightsScreen;
+        the old .trends-container / .stats-cards-container rules died with
+        their screens — every rule below has a live consumer) ---- */
+.analytics-container {
     height: 100%;
     width: 100%;
     padding: 0 $space-2;
@@ -444,19 +434,110 @@ Input {
     margin-bottom: $space-1;
 }
 
-.stats-cards-container {
-    margin-top: $space-1;
-}
-
-/* ---- Loading overlay (deleted wholesale by the async-loading chunk;
-        these rules keep today's overlay on-theme until then) ---- */
-.loading-message {
-    color: $text-secondary;
-}
-
-.loading-overlay-container {
-    width: 100%;
+/* ---- Scores screen (R-09: merged Best + All) ----
+   .data-screen: data-dense screens get the COMPACT gutter (0 2) instead of
+   .screen-container's $space-8 — the old 8-row padding plus a toolbar and a
+   pagination row overflowed a 32-row terminal (the pre-revamp screens never
+   clicked their pagination buttons, so the overflow went unobserved). */
+.data-screen {
     height: 100%;
-    align: center middle;
-    background: $bg-darker;
+    padding: 0 $space-2;
+    background: $bg-dark;
+}
+
+.data-screen > .title {
+    margin-bottom: $space-1;
+}
+
+.data-screen > .result-table {
+    margin-top: $space-1;
+    margin-bottom: $space-1;
+}
+
+.scores-toolbar {
+    width: 100%;
+    height: auto;
+    margin-bottom: $space-1;
+    align-vertical: middle;
+}
+
+.scores-toolbar > * {
+    margin-right: $space-2;
+}
+
+.scores-toolbar > Input {
+    width: 34;
+}
+
+.pagination-container {
+    margin-top: $space-1;
+    padding: 0 $space-2;
+    border: heavy $border-subtle;
+    background: $bg-card;
+    width: 100%;
+    height: auto;
+}
+
+.pagination-info {
+    color: $text-secondary;
+    height: 1;
+}
+
+.pagination-buttons {
+    width: 100%;
+    height: auto;
+}
+
+.pagination-buttons > Button {
+    margin-right: $space-2;
+}
+
+/* ---- Profiles / Settings (R-11/R-12): scrollable forms ---- */
+.profiles-screen,
+.settings-screen {
+    height: 100%;
+    padding: 0 $space-2;
+    background: $bg-dark;
+}
+
+.profiles-screen > .result-table {
+    height: auto;
+    max-height: 14;
+    margin-top: $space-1;
+    margin-bottom: $space-1;
+}
+
+/* ---- Compare verdict banner (R-13, D21) ---- */
+.verdict-banner {
+    border: heavy $border-default;
+    background: $bg-card;
+    padding: 0 $space-2;
+    margin-top: $space-2;
+    text-style: $font-weight-emphasis;
+    width: 100%;
+    height: auto;
+}
+
+/* ---- Run-screen status lines (R-10) ---- */
+#profile_display,
+#run_status,
+#run_counter_display,
+#cooldown_display {
+    color: $text-secondary;
+    margin-top: $space-1;
+    height: auto;
+}
+
+/* ---- Settings / Help / Profiles readouts ---- */
+#data_counts,
+#active_profile_display,
+#bindings_content,
+#help_notes {
+    color: $text-secondary;
+    margin-top: $space-1;
+    height: auto;
+}
+
+#bindings_content {
+    color: $text-primary;
 }

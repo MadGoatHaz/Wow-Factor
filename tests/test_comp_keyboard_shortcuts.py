@@ -1,105 +1,132 @@
-#!/usr/bin/env python3
+"""R-04..R-13 — keyboard bindings on the consolidated screens (plan §3.3).
+
+The pre-revamp file asserted bindings on ``RunSingleBenchmarkScreen``,
+``ViewBestScoresScreen``, ``ViewAllScoresScreen`` and a MOCK
+``BenchmarkTrendsScreen``. Bindings now come from the real consolidated
+classes with a HARMONIZED vocabulary (``go_back`` / ``quit_app`` / ``help``
+on every screen, via ``BaseScreen``), and ``HelpScreen`` renders them live
+from the registry — so a binding that exists cannot drift from the docs.
+
+One pilot presses a real key through the event pipeline (escape → go_back
+pops the scores screen).
 """
-Keyboard shortcuts tests from the comprehensive test suite.
-Tests bindings on MainMenu, Benchmark, View, and Trends screens.
-"""
 
-import os
-import sys
-import unittest
+from __future__ import annotations
 
-# Add the project root directory to Python path
-project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, project_root)
+import pytest
+from textual.screen import ModalScreen
 
+from conftest import pilot_app, wowfactor_app
+from ui.screens.analytics import InsightsScreen
+from ui.screens.benchmark import BenchmarkScreen
+from ui.screens.confirmation import ConfirmModal
+from ui.screens.goto import GotoPageModal
+from ui.screens.help import HelpScreen
 from ui.screens.main_menu import MainMenuScreen
-from ui.screens.benchmark import RunSingleBenchmarkScreen
-from ui.screens.views import ViewBestScoresScreen, ViewAllScoresScreen
-
-# Mock BenchmarkTrendsScreen
-class BenchmarkTrendsScreen:
-    BINDINGS = [
-        ("1", "line_chart", "Line Chart"),
-        ("2", "bar_chart", "Bar Chart"),
-        ("e", "export", "Export"),
-        ("b", "back", "Back"),
-        ("q", "quit", "Quit"),
-    ]
+from ui.screens.profiles import ProfilesScreen
+from ui.screens.scores import ScoresScreen
+from ui.screens.settings import SettingsScreen
+from ui.screens.views.charts import CompareCPUScreen
 
 
-class TestKeyboardShortcuts(unittest.TestCase):
-    """Test keyboard shortcuts functionality"""
-
-    def test_main_menu_bindings(self):
-        """Test main menu keyboard shortcuts are defined"""
-        screen = MainMenuScreen()
-        bindings = {}
-        for b in screen.BINDINGS:
-            if isinstance(b, tuple):
-                bindings[b[0]] = b
+def _merged_bindings(cls) -> dict[str, str]:
+    """Collect BINDINGS across the MRO (Textual merges them at runtime)."""
+    merged: dict[str, str] = {}
+    for klass in reversed(cls.__mro__):
+        for binding in getattr(klass, "BINDINGS", None) or []:
+            if isinstance(binding, tuple):
+                merged[binding[0]] = binding[1]
             else:
-                bindings[b.key] = b
-
-        self.assertIn("q", bindings)
-
-    def test_benchmark_screen_bindings(self):
-        """Test benchmark screen keyboard shortcuts"""
-        screen = RunSingleBenchmarkScreen()
-        bindings = {}
-        for b in screen.BINDINGS:
-            if isinstance(b, tuple):
-                bindings[b[0]] = b
-            else:
-                bindings[b.key] = b
-
-        self.assertIn("b", bindings)  # Back
-        self.assertIn("q", bindings)  # Quit
-
-    def test_data_screen_bindings(self):
-        """Test data viewing screen keyboard shortcuts"""
-        # Test ViewBestScoresScreen
-        screen = ViewBestScoresScreen()
-        bindings = {}
-        for b in screen.BINDINGS:
-            if isinstance(b, tuple):
-                bindings[b[0]] = b
-            else:
-                bindings[b.key] = b
-
-        self.assertIn("b", bindings)  # Back
-        self.assertIn("q", bindings)  # Quit
-
-        # Test ViewAllScoresScreen (should have pagination shortcuts)
-        screen = ViewAllScoresScreen()
-        bindings = {}
-        for b in screen.BINDINGS:
-            if isinstance(b, tuple):
-                bindings[b[0]] = b
-            else:
-                bindings[b.key] = b
-
-        self.assertIn("pageup", bindings)  # Previous page
-        self.assertIn("pagedown", bindings)  # Next page
-        self.assertIn("home", bindings)  # First page
-        self.assertIn("end", bindings)  # Last page
-        self.assertIn("g", bindings)  # Go to page
-
-    def test_trends_screen_bindings(self):
-        """Test benchmark trends screen keyboard shortcuts"""
-        screen = BenchmarkTrendsScreen()
-        bindings = {}
-        for b in screen.BINDINGS:
-            if isinstance(b, tuple):
-                bindings[b[0]] = b
-            else:
-                bindings[b.key] = b
-
-        self.assertIn("1", bindings)  # Line chart
-        self.assertIn("2", bindings)  # Bar chart
-        self.assertIn("e", bindings)  # Export chart
-        self.assertIn("b", bindings)  # Back
-        self.assertIn("q", bindings)  # Quit
+                merged[binding.key] = binding.action
+    return merged
 
 
-if __name__ == "__main__":
-    unittest.main()
+NON_MODAL_SCREENS = [
+    MainMenuScreen, BenchmarkScreen, ScoresScreen, CompareCPUScreen,
+    InsightsScreen, ProfilesScreen, SettingsScreen, HelpScreen,
+]
+
+
+class TestHarmonizedVocabulary:
+    @pytest.mark.parametrize("cls", NON_MODAL_SCREENS, ids=lambda c: c.__name__)
+    def test_screen_has_back_quit_and_help(self, cls):
+        bindings = _merged_bindings(cls)
+        assert "b" in bindings and "q" in bindings and "?" in bindings, (
+            f"{cls.__name__} lost the harmonized b/q/? vocabulary"
+        )
+
+    @pytest.mark.parametrize("cls", NON_MODAL_SCREENS, ids=lambda c: c.__name__)
+    def test_back_actions_resolve_on_the_class(self, cls):
+        # The actions must EXIST as methods (a binding to a missing action
+        # is a dead key — the audit's dead-handler bug class).
+        assert hasattr(cls, "action_go_back")
+        assert hasattr(cls, "action_quit_app")
+        assert hasattr(cls, "action_help")
+
+    def test_menu_escape_is_quit_confirm_not_go_back(self):
+        """The menu is the ROOT — 'back' there would pop into the void."""
+        bindings = _merged_bindings(MainMenuScreen)
+        assert bindings["escape"] == "quit_confirm"
+        assert bindings["b"] == "quit_confirm"
+        assert bindings["q"] == "quit_app"
+
+    def test_benchmark_screen_has_run_keys(self):
+        bindings = _merged_bindings(BenchmarkScreen)
+        assert bindings["ctrl+s"] == "start_benchmark"
+        assert bindings["ctrl+x"] == "stop_benchmark"
+
+    def test_scores_screen_has_data_keys(self):
+        bindings = _merged_bindings(ScoresScreen)
+        for key, action in (
+            ("pageup", "previous_page"), ("pagedown", "next_page"),
+            ("home", "first_page"), ("end", "last_page"),
+            ("g", "goto_page"), ("e", "export"), ("m", "toggle_mode"),
+            ("/", "focus_search"),
+        ):
+            assert bindings.get(key) == action, f"scores lost {key!r}"
+
+    def test_insights_screen_has_tab_keys(self):
+        bindings = _merged_bindings(InsightsScreen)
+        assert bindings["1"] == "tab_distribution"
+        assert bindings["2"] == "tab_trend"
+        assert bindings["3"] == "tab_stats"
+
+    def test_compare_screen_has_compare_keys(self):
+        bindings = _merged_bindings(CompareCPUScreen)
+        assert bindings["c"] == "compare"
+        assert bindings["1"] == "focus_first"
+        assert bindings["2"] == "focus_second"
+
+
+class TestModalBindings:
+    """8.2.8 bare modals do NOT escape-dismiss — each modal binds escape."""
+
+    def test_confirm_modal_binds_enter_escape_n(self):
+        bindings = _merged_bindings(ConfirmModal)
+        assert bindings["enter"] == "confirm"
+        assert bindings["escape"] == "cancel"
+        assert bindings["n"] == "cancel"
+        assert issubclass(ConfirmModal, ModalScreen)
+
+    def test_goto_modal_binds_escape(self):
+        bindings = _merged_bindings(GotoPageModal)
+        assert bindings["escape"] == "cancel"
+        assert issubclass(GotoPageModal, ModalScreen)
+
+
+class TestEscapeBehaviourPilot:
+    async def test_escape_pops_the_scores_screen(self):
+        """The binding works through the REAL event pipeline."""
+        from ui.screens.main_menu import MainMenuScreen as Menu
+
+        async with pilot_app(app=wowfactor_app()) as pilot:
+            await pilot.pause()
+            assert type(pilot.app.screen).__name__ == "MainMenuScreen"
+            pilot.app.push_screen(ScoresScreen())
+            await pilot.pause()
+            assert type(pilot.app.screen).__name__ == "ScoresScreen"
+            await pilot.press("escape")
+            await pilot.pause()
+            assert type(pilot.app.screen).__name__ == "MainMenuScreen", (
+                "escape did not pop back to the menu"
+            )

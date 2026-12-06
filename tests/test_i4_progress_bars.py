@@ -1,325 +1,207 @@
-"""Tests for CHUNK-I4: Fix Benchmark Progress Bars."""
+"""R-10 — benchmark progress behaviour (chunk I4 intent, plan §4.2/§8.3).
 
-import ast
-import asyncio
-import inspect
-import sys
+The pre-revamp file source-grepped ``RunSingleBenchmarkScreen`` /
+``RunBatchBenchmarkScreen``. Plan §8.3 prefers behaviour over inspection, so
+these pilots observe the REAL progress plumbing of the consolidated
+``BenchmarkScreen``:
+
+* the ProgressBar total is the REAL duration (no fake ``total=999999999``);
+* progress advances with elapsed time and the percentage is correct;
+* the ETA sub-widget toggles with ``_set_progress_eta_visibility`` (the R-14
+  fix: ``show_eta`` is consumed at compose time, so ``#eta`` is toggled);
+* batch mode shows a RUN n/N counter and totals over the run count;
+* the cooldown wait is INTERRUPTIBLE by the cooperative stop event (R-10:
+  ``threading.Event.wait`` replaces the old ``asyncio.sleep`` loop — an
+  uninterruptible wait would make the stop test time out);
+* ``ProgressBar.update()`` rejects ``completed=`` (installed-API fact);
+* D16: the indeterminate/infinite branch is deleted — the workload is
+  always launched with ``is_infinite=False``;
+* the dead patterns stay dead (no Markdown, no json.dumps, no overlay,
+  no fake totals, no ``time.sleep`` in the run screen).
+"""
+
+from __future__ import annotations
+
+import time
 from pathlib import Path
-from unittest.mock import MagicMock, patch
 
 import pytest
+from textual.app import App
+from textual.widgets import ProgressBar
 
-# Ensure project root is on path
-project_root = Path(__file__).parent.parent
-if str(project_root) not in sys.path:
-    sys.path.insert(0, str(project_root))
+from conftest import pause_until, pilot_app
+from factories import make_result_dict
+from ui.screens.benchmark import BenchmarkScreen, _set_progress_eta_visibility
+
+BENCHMARK_SOURCE = (
+    Path(__file__).resolve().parents[1] / "ui" / "screens" / "benchmark.py"
+).read_text(encoding="utf-8")
 
 
-class TestI4SingleBenchmarkProgress:
-    """Tests for RunSingleBenchmarkScreen progress bar improvements."""
+def _canned_result(ops: float = 1234.5) -> dict:
+    return make_result_dict(
+        processor_model="Test CPU", platform="linux",
+        ops_per_second=ops, total_operations=int(ops * 10), num_threads=2,
+        timestamp="2026-01-01 12:00:00",
+        file_path="benchmark_results/canned.json",
+    )
 
-    def test_progress_bar_not_fake_total(self):
-        """Progress bar no longer uses total=999999999 fake value."""
-        with open("ui/screens/benchmark.py") as f:
-            source = f.read()
-        assert "999999999" not in source, (
-            "Fake total=999999999 should be removed from progress bars"
+
+def _stubbing_execute(monkeypatch, *, ticks=(), delay_per_tick=0.0):
+    """Stub the screen module's execute; record launch args + tick progress."""
+    import ui.screens.benchmark as benchmark_module
+
+    captured: list[dict] = []
+
+    def fake_run(*args, **kwargs):
+        captured.append({"args": args, "kwargs": kwargs})
+        cb = kwargs.get("progress_callback") or (
+            args[3] if len(args) > 3 else None
+        )
+        if cb:
+            for total_ops, current, start in ticks:
+                cb(total_ops, current, start)
+        return _canned_result()
+
+    monkeypatch.setattr(benchmark_module, "execute_single_benchmark_run", fake_run)
+    return captured
+
+
+class TestSingleRunProgress:
+    async def test_progress_total_is_the_real_duration(self, monkeypatch):
+        captured = _stubbing_execute(
+            monkeypatch, ticks=[(500, 5.0, 0.0), (1000, 10.0, 0.0)]
         )
 
-    def test_no_loading_overlay_navigation(self):
-        """Single benchmark should not navigate to loading overlay."""
-        from ui.screens.benchmark import RunSingleBenchmarkScreen
-        source = inspect.getsource(RunSingleBenchmarkScreen)
-        assert 'navigate_to("loading_overlay")' not in source, (
-            "Single benchmark should not push loading overlay"
-        )
-        assert 'navigate_to("loading_overlay"' not in source, (
-            "No loading overlay navigation in single benchmark"
-        )
+        async with pilot_app(screen=BenchmarkScreen()) as pilot:
+            screen = pilot.app.screen
+            screen.query_one("#duration_input").value = "15"
+            screen.action_start_benchmark()
+            await pause_until(pilot, lambda: not screen._run_active)
 
-    def test_no_markdown_widget_in_compose(self):
-        """Single benchmark should not compose Markdown widget."""
-        from ui.screens.benchmark import RunSingleBenchmarkScreen
-        source = inspect.getsource(RunSingleBenchmarkScreen)
-        assert "Markdown(" not in source, (
-            "Markdown widget should be replaced by DataTable in single benchmark"
-        )
+            pb = screen.query_one("#benchmark_progress", ProgressBar)
+            # D16 + I4: determinate over the REAL duration, launched with
+            # is_infinite=False (the infinite branch is deleted).
+            assert captured[0]["args"][1] is False
+            assert pb.total == 15
+            assert pb.progress == 10
+            assert pb.percentage == pytest.approx(10 / 15)
 
-    def test_datatable_in_compose(self):
-        """Single benchmark should compose a DataTable for results."""
-        from ui.screens.benchmark import RunSingleBenchmarkScreen
-        source = inspect.getsource(RunSingleBenchmarkScreen)
-        assert "DataTable" in source, (
-            "DataTable should be composed for structured results display"
-        )
-        assert 'id="result_table"' in source, (
-            "DataTable should have id='result_table'"
-        )
+    async def test_eta_subwidget_toggles_with_run_state(self, monkeypatch):
+        _stubbing_execute(monkeypatch, ticks=[(100, 1.0, 0.0)])
 
-    def test_progress_handler_uses_elapsed_time(self):
-        """on_benchmark_progress should use elapsed_time for progress."""
-        from ui.screens.benchmark import RunSingleBenchmarkScreen
-        source = inspect.getsource(RunSingleBenchmarkScreen)
-        assert "elapsed_time" in source or "_benchmark_duration" in source, (
-            "Progress handler should use elapsed_time or duration for real progress"
-        )
+        async with pilot_app(screen=BenchmarkScreen()) as pilot:
+            screen = pilot.app.screen
+            pb = screen.query_one("#benchmark_progress", ProgressBar)
+            # Hidden before a run.
+            assert pb.display is False
 
-    def test_on_completion_no_overlay_dismissal(self):
-        """on_benchmark_completion should not call go_back to dismiss overlay."""
-        from ui.screens.benchmark import RunSingleBenchmarkScreen
-        source = inspect.getsource(RunSingleBenchmarkScreen)
-        method_source = source.split("def on_benchmark_completion")[1].split("def ")[0] if "def on_benchmark_completion" in source else ""
-        assert "go_back" not in method_source, (
-            "on_benchmark_completion should not call navigation.go_back() for overlay"
-        )
+            screen.action_start_benchmark()
+            await pilot.pause(0.1)
+            # R-14: show_eta is consumed at compose time; the #eta SUB-WIDGET
+            # carries the visibility.
+            eta = pb.query_one("#eta")
+            assert eta.display is True
 
-    def test_no_json_dumps_in_single_screen(self):
-        """Single benchmark should not dump raw JSON for results display."""
-        from ui.screens.benchmark import RunSingleBenchmarkScreen
-        source = inspect.getsource(RunSingleBenchmarkScreen)
-        assert "json.dumps" not in source, (
-            "Should not use json.dumps for results display"
+            await pause_until(pilot, lambda: not screen._run_active)
+            await pilot.pause()
+            # Completion hides the bar entirely.
+            assert pb.display is False
+
+
+class TestBatchProgress:
+    async def test_batch_counter_and_total_use_run_count(self, monkeypatch):
+        import ui.screens.benchmark as benchmark_module
+
+        def fake_run(*args, **kwargs):
+            # A tick of work per run so the counter is observable mid-run
+            # (completion CLEARS the counter — asserting after it would be
+            # asserting the reset, not the progress).
+            time.sleep(0.15)
+            return _canned_result(500.0)
+
+        monkeypatch.setattr(
+            benchmark_module, "execute_single_benchmark_run", fake_run
         )
 
-    def test_progress_bar_not_static_total(self):
-        """Progress bar should not have hardcoded total=999999999."""
-        from ui.screens.benchmark import RunSingleBenchmarkScreen
-        source = inspect.getsource(RunSingleBenchmarkScreen)
-        assert "total=999999999" not in source, (
-            "ProgressBar should not use fake total value"
-        )
-        assert "elapsed_time" in source, (
-            "Progress bar should use elapsed_time for real progress"
-        )
+        async with pilot_app(screen=BenchmarkScreen()) as pilot:
+            screen = pilot.app.screen
+            from textual.widgets import RadioButton
 
-    def test_duration_tracking_attribute(self):
-        """Screen should track benchmark duration for progress calculation."""
-        from ui.screens.benchmark import RunSingleBenchmarkScreen
-        source = inspect.getsource(RunSingleBenchmarkScreen)
-        assert "_benchmark_duration" in source, (
-            "Screen should track _benchmark_duration for time-based progress"
-        )
+            screen.query_one("#mode_batch", RadioButton).value = True
+            await pilot.pause()
+            screen.query_one("#batch_runs_input").value = "2"
+            screen.query_one("#cooldown_input").value = "0"
+            screen.action_start_benchmark()
 
-
-class TestI4BatchBenchmarkProgress:
-    """Tests for RunBatchBenchmarkScreen progress bar improvements."""
-
-    def test_progress_bar_uses_batch_count(self):
-        """Batch progress bar should use actual batch run count as total."""
-        from ui.screens.benchmark import RunBatchBenchmarkScreen
-        source = inspect.getsource(RunBatchBenchmarkScreen)
-        assert "total_runs" in source or "_total_batch_runs" in source, (
-            "Batch progress should use real batch run count"
-        )
-
-    def test_no_markdown_widget_in_batch_compose(self):
-        """Batch benchmark should not compose Markdown widget."""
-        from ui.screens.benchmark import RunBatchBenchmarkScreen
-        source = inspect.getsource(RunBatchBenchmarkScreen)
-        assert "Markdown(" not in source, (
-            "Markdown widget should be replaced by DataTable in batch benchmark"
-        )
-
-    def test_datatable_in_batch_compose(self):
-        """Batch benchmark should compose a DataTable for results."""
-        from ui.screens.benchmark import RunBatchBenchmarkScreen
-        source = inspect.getsource(RunBatchBenchmarkScreen)
-        assert "DataTable" in source, (
-            "DataTable should be composed for structured batch results"
-        )
-        assert 'id="batch_result_table"' in source, (
-            "DataTable should have id='batch_result_table'"
-        )
-
-    def test_batch_progress_shows_run_number(self):
-        """Batch progress handler should update with batch_run_number."""
-        from ui.screens.benchmark import RunBatchBenchmarkScreen
-        source = inspect.getsource(RunBatchBenchmarkScreen)
-        assert "batch_run_number" in source, (
-            "Batch progress should display run number in progress bar"
-        )
-
-    def test_no_json_dumps_in_batch_screen(self):
-        """Batch benchmark should not dump raw JSON for results display."""
-        from ui.screens.benchmark import RunBatchBenchmarkScreen
-        source = inspect.getsource(RunBatchBenchmarkScreen)
-        assert "json.dumps" not in source, (
-            "Should not use json.dumps for batch results display"
-        )
-
-    def test_batch_result_table_display(self):
-        """Batch completion should populate DataTable with per-run data."""
-        from ui.screens.benchmark import RunBatchBenchmarkScreen
-        source = inspect.getsource(RunBatchBenchmarkScreen)
-        assert "batch_result_table" in source, (
-            "Batch results should be displayed in batch_result_table DataTable"
-        )
-
-
-class TestI4AsyncCooldown:
-    """Tests for async sleep replacement in batch cooldown."""
-
-    def test_no_time_sleep_in_batch_worker(self):
-        """Batch worker should not use time.sleep (blocks event loop)."""
-        from ui.screens.benchmark import RunBatchBenchmarkScreen
-        worker_source = inspect.getsource(
-            RunBatchBenchmarkScreen._batch_benchmark_worker_function
-        )
-        assert "time.sleep" not in worker_source, (
-            "Batch worker cooldown should use asyncio.sleep, not time.sleep"
-        )
-
-    def test_uses_asyncio_sleep_in_cooldown(self):
-        """Batch worker cooldown should use await asyncio.sleep."""
-        from ui.screens.benchmark import RunBatchBenchmarkScreen
-        worker_source = inspect.getsource(
-            RunBatchBenchmarkScreen._batch_benchmark_worker_function
-        )
-        assert "asyncio.sleep" in worker_source, (
-            "Batch worker cooldown should use await asyncio.sleep(1)"
-        )
-
-    def test_batch_worker_is_async(self):
-        """_batch_benchmark_worker_function should be an async function."""
-        from ui.screens.benchmark import RunBatchBenchmarkScreen
-        func = RunBatchBenchmarkScreen._batch_benchmark_worker_function
-        assert asyncio.iscoroutinefunction(func), (
-            "_batch_benchmark_worker_function should be async to use asyncio.sleep"
-        )
-
-
-class TestI4BenchmarkProgressMessage:
-    """Tests for BenchmarkProgress message with elapsed_time."""
-
-    def test_message_has_elapsed_time_field(self):
-        """BenchmarkProgress message should include elapsed_time."""
-        from ui.messages import BenchmarkProgress
-        msg = BenchmarkProgress(total_ops=1000, ops_per_second=500.0, elapsed_time=2.0)
-        assert msg.elapsed_time == 2.0
-        assert msg.total_ops == 1000
-        assert msg.ops_per_second == 500.0
-
-    def test_message_elapsed_time_defaults_to_zero(self):
-        """BenchmarkProgress elapsed_time should default to 0.0."""
-        from ui.messages import BenchmarkProgress
-        msg = BenchmarkProgress(total_ops=100, ops_per_second=10.0)
-        assert msg.elapsed_time == 0.0
-
-
-class TestI4ModuleLevelChecks:
-    """Module-level checks for I4 changes."""
-
-    def test_no_markdown_import_in_benchmark_module(self):
-        """benchmark.py should not import Markdown widget."""
-        with open("ui/screens/benchmark.py") as f:
-            source = f.read()
-        widgets_line = [l for l in source.split("\n") if "from textual.widgets" in l][0]
-        assert "Markdown" not in widgets_line, (
-            "Markdown import should be removed from benchmark.py"
-        )
-
-    def test_datatable_import_in_benchmark_module(self):
-        """benchmark.py should import DataTable widget."""
-        with open("ui/screens/benchmark.py") as f:
-            source = f.read()
-        widgets_line = [l for l in source.split("\n") if "from textual.widgets" in l][0]
-        assert "DataTable" in widgets_line, (
-            "DataTable should be imported in benchmark.py"
-        )
-
-    def test_asyncio_import_in_benchmark_module(self):
-        """benchmark.py should import asyncio for non-blocking sleep."""
-        with open("ui/screens/benchmark.py") as f:
-            source = f.read()
-        assert "import asyncio" in source, (
-            "asyncio should be imported for await asyncio.sleep()"
-        )
-
-    def test_no_time_sleep_in_benchmark_module(self):
-        """benchmark.py should not contain time.sleep anywhere."""
-        with open("ui/screens/benchmark.py") as f:
-            source = f.read()
-        assert "time.sleep" not in source, (
-            "All time.sleep calls should be replaced with asyncio.sleep"
-        )
-
-    def test_no_navigate_to_loading_overlay_in_module(self):
-        """benchmark.py should not navigate to loading overlay anywhere."""
-        with open("ui/screens/benchmark.py") as f:
-            source = f.read()
-        assert 'loading_overlay' not in source, (
-            "loading_overlay navigation should be removed from benchmark.py"
-        )
-
-    def test_benchmark_module_imports_cleanly(self):
-        """benchmark.py should import without errors."""
-        try:
-            from ui.screens.benchmark import (
-                RunSingleBenchmarkScreen,
-                RunBatchBenchmarkScreen,
+            counter = screen.query_one("#run_counter_display")
+            pb = screen.query_one("#benchmark_progress", ProgressBar)
+            # Mid-run: the counter shows RUN n/N (start sets "RUN 0/N", the
+            # first progress message moves it) and the bar totals RUNS.
+            await pause_until(
+                pilot, lambda: str(counter.content) not in ("", "RUN 0/2")
             )
-            assert RunSingleBenchmarkScreen is not None
-            assert RunBatchBenchmarkScreen is not None
-        except ImportError as e:
-            pytest.fail(f"Failed to import benchmark screens: {e}")
+            assert str(counter.content) in ("RUN 1/2", "RUN 2/2")
+            assert pb.total == 2  # over RUNS, not a fake constant
 
-
-class TestI4ProgressBarRuntimeSmoke:
-    """Headless regression: ProgressBar.update() must use the installed API.
-
-    Guards against the Textual 8.x crash where ``update()`` accepts
-    ``total``/``progress``/``advance`` but NOT ``completed``. Exercises the
-    determinate (finite) and indeterminate (infinite) paths on both benchmark
-    screens without launching a real benchmark worker.
-    """
-
-    async def test_single_screen_progress_paths_do_not_raise(self):
-        """Determinate + indeterminate ProgressBar paths must not raise TypeError."""
-        from textual.app import App
-        from textual.widgets import ProgressBar
-        from ui.screens.benchmark import RunSingleBenchmarkScreen, _set_progress_eta_visibility
-
-        class TestApp(App):
-            CSS_PATH = None
-
-        async with TestApp().run_test() as pilot:
-            pilot.app.push_screen(RunSingleBenchmarkScreen())
+            await pause_until(pilot, lambda: not screen._run_active)
             await pilot.pause()
-            pb = pilot.app.screen.query_one("#benchmark_progress", ProgressBar)
+            # Completion clears the counter and shows the per-run table.
+            assert str(counter.content) == ""
+            from textual.widgets import DataTable
 
-            # Determinate path (finite duration) -- the line that used to crash.
-            pb.update(total=15, progress=0)
-            _set_progress_eta_visibility(pb, visible=True)
-            pb.update(total=15, progress=7.5)
-            assert pb.percentage == 0.5
+            table = screen.query_one("#batch_result_table", DataTable)
+            assert table.display is True
+            assert table.row_count == 3  # 2 runs + AVERAGE row
 
-            # Indeterminate path (infinite duration): total=None, ETA hidden.
-            pb.update(total=None)
-            _set_progress_eta_visibility(pb, visible=False)
-            assert pb.percentage is None
 
-    async def test_batch_screen_progress_path_does_not_raise(self):
-        """Batch determinate ProgressBar path must not raise TypeError."""
-        from textual.app import App
-        from textual.widgets import ProgressBar
-        from ui.screens.benchmark import RunBatchBenchmarkScreen, _set_progress_eta_visibility
+class TestCooldownInterruptibility:
+    """R-10/B-05: the cooldown must yield to the cooperative stop event."""
 
-        class TestApp(App):
-            CSS_PATH = None
+    async def test_stop_during_cooldown_returns_promptly(self, monkeypatch):
+        import ui.screens.benchmark as benchmark_module
 
-        async with TestApp().run_test() as pilot:
-            pilot.app.push_screen(RunBatchBenchmarkScreen())
+        def fake_run(*args, **kwargs):
+            stop_event = kwargs.get("stop_event") or (
+                args[4] if len(args) > 4 else None
+            )
+            if stop_event is not None:
+                # First run: simulate a tick of work, then the cooldown wait
+                # below blocks on the event — the stop must cut it short.
+                if stop_event.wait(0.05):
+                    return {"interrupted": True, "message": "stopped"}
+            return _canned_result(500.0)
+
+        monkeypatch.setattr(
+            benchmark_module, "execute_single_benchmark_run", fake_run
+        )
+
+        async with pilot_app(screen=BenchmarkScreen()) as pilot:
+            screen = pilot.app.screen
+            from textual.widgets import RadioButton
+
+            screen.query_one("#mode_batch", RadioButton).value = True
             await pilot.pause()
-            pb = pilot.app.screen.query_one("#batch_progress", ProgressBar)
-            pb.update(total=5, progress=0)
-            _set_progress_eta_visibility(pb, visible=True)
-            pb.update(total=5, progress=2)
-            assert pb.percentage == 0.4
+            screen.query_one("#batch_runs_input").value = "2"
+            screen.query_one("#cooldown_input").value = "2"  # 2s cooldown
+            screen.action_start_benchmark()
+            await pilot.pause(0.3)  # run 1 done, now in the 2s cooldown
+
+            started = time.monotonic()
+            screen.action_stop_benchmark()
+            await pause_until(pilot, lambda: not screen._run_active)
+            elapsed = time.monotonic() - started
+            # An uninterruptible sleep would take ~2s; Event.wait cuts it.
+            assert elapsed < 1.5, (
+                f"stop during cooldown took {elapsed:.2f}s — the wait is not "
+                "interruptible by the cooperative stop event"
+            )
+
+
+class TestProgressBarApiFacts:
+    """Installed-API regressions (Textual 8.x: update() rejects completed=)."""
 
     async def test_update_rejects_completed_kwarg(self):
-        """Installed API rejects 'completed'; 'progress' is the valid kwarg."""
-        from textual.widgets import ProgressBar
-
         pb = ProgressBar()
         try:
             pb.update(total=10, completed=0)
@@ -327,6 +209,47 @@ class TestI4ProgressBarRuntimeSmoke:
             pass
         else:
             pytest.fail("ProgressBar.update() unexpectedly accepted 'completed'")
-        # The replacement kwarg is accepted.
         pb.update(total=10, progress=4)
         assert pb.percentage == 0.4
+
+    async def test_progress_paths_do_not_raise(self):
+        """Determinate path on the consolidated screen must not raise."""
+        from conftest import wowfactor_app
+
+        class TestApp(App):
+            CSS_PATH = None
+
+        async with TestApp().run_test() as pilot:
+            pilot.app.push_screen(BenchmarkScreen())
+            await pilot.pause()
+            pb = pilot.app.screen.query_one("#benchmark_progress", ProgressBar)
+            pb.update(total=15, progress=0)
+            _set_progress_eta_visibility(pb, visible=True)
+            pb.update(total=15, progress=7.5)
+            assert pb.percentage == 0.5
+            pb.update(total=None)
+            _set_progress_eta_visibility(pb, visible=False)
+            assert pb.percentage is None
+
+
+class TestDeadPatternsStayDead:
+    """C5/D16 guards on the consolidated run screen source."""
+
+    def test_no_fake_progress_totals(self):
+        assert "999999999" not in BENCHMARK_SOURCE
+
+    def test_no_markdown_widget(self):
+        assert "Markdown(" not in BENCHMARK_SOURCE
+
+    def test_no_json_dumps_for_results(self):
+        assert "json.dumps" not in BENCHMARK_SOURCE
+
+    def test_no_loading_overlay_reference(self):
+        assert "loading_overlay" not in BENCHMARK_SOURCE
+
+    def test_no_blocking_time_sleep(self):
+        assert "time.sleep" not in BENCHMARK_SOURCE
+
+    def test_no_infinite_mode_branch(self):
+        """D16: the hardcoded is_infinite=False indeterminate branch is gone."""
+        assert "is_infinite=True" not in BENCHMARK_SOURCE

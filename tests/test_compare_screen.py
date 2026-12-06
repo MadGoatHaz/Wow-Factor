@@ -25,7 +25,9 @@ from conftest import (
     NESTED_CORPUS_AMD,
     NESTED_CORPUS_APPLE,
     NESTED_CORPUS_INTEL,
+    pause_until,
     pilot_app,
+    wowfactor_app,
 )
 
 AMD = NESTED_CORPUS_AMD
@@ -49,9 +51,10 @@ class TestCompareCPUDropdownPopulation:
 
         from ui.screens.views.charts import CompareCPUScreen
 
-        async with pilot_app(screen=CompareCPUScreen()) as pilot:
+        async with pilot_app(app=wowfactor_app(), screen=CompareCPUScreen()) as pilot:
             screen = pilot.app.screen
-            await pilot.pause()
+            # R-05: population runs on a threaded worker — wait for it.
+            await pause_until(pilot, lambda: screen.available_cpus != [])
 
             first = screen.query_one("#first_cpu_select", Select)
             second = screen.query_one("#second_cpu_select", Select)
@@ -86,12 +89,19 @@ class TestCompareCPUDropdownPopulation:
 
         monkeypatch.setattr(charts_module, "load_results", lambda *a, **k: [])
 
-        async with pilot_app(screen=CompareCPUScreen()) as pilot:
+        async with pilot_app(app=wowfactor_app(), screen=CompareCPUScreen()) as pilot:
             screen = pilot.app.screen
-            await pilot.pause()
+            from textual.widgets import Static
 
-            first = screen.query_one("#first_cpu_select", Select)
+            loading = screen.query_one("#loading_display", Static)
+            # The empty corpus resolves to the honest empty-state banner on
+            # the same status widget (R-05 inline skeleton pattern).
+            await pause_until(
+                pilot,
+                lambda: "FEWER THAN 2" in str(loading.content),
+            )
             assert screen.available_cpus == []
+            first = screen.query_one("#first_cpu_select", Select)
             with pytest.raises(InvalidSelectValueError):
                 first.value = AMD
 
@@ -102,9 +112,9 @@ class TestCompareButtonFlow:
     async def test_compare_renders_stats_table(self, nested_results_corpus):
         from ui.screens.views.charts import CompareCPUScreen
 
-        async with pilot_app(screen=CompareCPUScreen()) as pilot:
+        async with pilot_app(app=wowfactor_app(), screen=CompareCPUScreen()) as pilot:
             screen = pilot.app.screen
-            await pilot.pause()
+            await pause_until(pilot, lambda: screen.available_cpus != [])
 
             first = screen.query_one("#first_cpu_select", Select)
             second = screen.query_one("#second_cpu_select", Select)
@@ -135,9 +145,9 @@ class TestCompareButtonFlow:
         """V8 regression: clear() keeps columns -> DuplicateKey on re-add."""
         from ui.screens.views.charts import CompareCPUScreen
 
-        async with pilot_app(screen=CompareCPUScreen()) as pilot:
+        async with pilot_app(app=wowfactor_app(), screen=CompareCPUScreen()) as pilot:
             screen = pilot.app.screen
-            await pilot.pause()
+            await pause_until(pilot, lambda: screen.available_cpus != [])
 
             first = screen.query_one("#first_cpu_select", Select)
             second = screen.query_one("#second_cpu_select", Select)
@@ -149,7 +159,8 @@ class TestCompareButtonFlow:
                 await pilot.click("#compare_button")
                 await pilot.pause()
 
-            assert len(table.columns) == 3, (
+            # R-13 added the Δ % column: metric + cpu1 + cpu2 + delta = 4.
+            assert len(table.columns) == 4, (
                 f"columns accumulated across compares: {list(table.columns)}"
             )
             assert len(table_rows(table)) == 5
@@ -160,9 +171,9 @@ class TestCompareButtonFlow:
         """No selection -> warning path, table stays empty (no crash)."""
         from ui.screens.views.charts import CompareCPUScreen
 
-        async with pilot_app(screen=CompareCPUScreen()) as pilot:
+        async with pilot_app(app=wowfactor_app(), screen=CompareCPUScreen()) as pilot:
             screen = pilot.app.screen
-            await pilot.pause()
+            await pause_until(pilot, lambda: screen.available_cpus != [])
             await pilot.click("#compare_button")
             await pilot.pause()
             table = screen.query_one("#comparison_table", DataTable)

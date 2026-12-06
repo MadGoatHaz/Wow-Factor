@@ -1,28 +1,74 @@
-import asyncio
+"""BenchmarkScreen — the merged run screen (R-10, plan §4.2).
+
+Merges ``RunSingleBenchmarkScreen`` and ``RunBatchBenchmarkScreen`` (near
+duplicates: same worker pattern, same bindings, same progress plumbing) into
+ONE screen with a ``SINGLE`` | ``BATCH`` mode toggle.
+
+Fixes landed here:
+  * D8/D9 — ONE result display, never both: SINGLE shows a headline ``Static``;
+    BATCH shows the per-run ``DataTable`` (with an AVERAGE row). The old screen
+    rendered the same numbers twice (summary Static + metrics DataTable);
+  * duplicate completion toasts — completion fires exactly ONE ``app.notify()``
+    (the old handler fired two: "completed successfully!" AND "complete: N
+    ops/sec", at benchmark.py:227-236 and 497-505 in the pre-revamp file);
+  * D6/S-01/B-05 — the batch loop runs under ``run_worker(thread=True)`` and
+    Stop is a COOPERATIVE ``threading.Event``: ``exclusive=True`` cancellation
+    cannot kill a running Python thread (audit V13, runtime-verified), and
+    ``core.benchmark`` now checks the event inside ``_cpu_workload`` so a stop
+    ends the run within one op batch and saves NOTHING (interrupted runs must
+    not pollute the corpus);
+  * D16 — the hardcoded-``is_infinite=False`` indeterminate branch is DELETED
+    (no UI exposes an infinite mode; honesty rule §7.2);
+  * R-11 — inputs prefill from the ACTIVE profile's defaults (or the config
+    defaults); the header shows ``PROFILE: <name>``;
+  * mid-run ``b``/``escape``/``q`` are guarded by the ``QUIT_MIDRUN``
+    ``ConfirmModal`` with honest wording (the app exits; partial results are
+    not saved);
+  * workload failure renders an inline ``✘ RUN FAILED`` panel with a Run Again
+    button — never a bare toast.
+
+Benchmark math and scoring semantics are UNCHANGED (plan §10): this screen
+only adds the stop-event plumbing; ``_cpu_workload``'s math, the
+ops/duration formula, and the save schema are untouched.
+"""
+
+from __future__ import annotations
+
 import logging
 import multiprocessing
+import threading
+
+from textual import on
 from textual.app import ComposeResult
-from textual.widgets import Button, Static, Input, ProgressBar, DataTable, Footer
-from textual.containers import Container, VerticalScroll, Horizontal
-from textual.worker import WorkerCancelled
+from textual.binding import Binding
+from textual.containers import Container, Horizontal, VerticalScroll
+from textual.widgets import (
+    Button,
+    DataTable,
+    Footer,
+    Input,
+    ProgressBar,
+    RadioButton,
+    RadioSet,
+    Static,
+)
 
-# Import shared components to avoid circular imports
-from ui.shared import WowFactorHeader, app_gradient_ramp, colorize_text_gradient
-
-# Import core benchmark functions
 from core.benchmark import execute_single_benchmark_run, format_large_number
-# R-03 (plan §5.2): the completion payload is parsed through the typed
-# core.results contract — display fields come from typed accessors, never
-# hand-rolled ``result_data['system'][...]`` reads.
 from core.results import parse_result
-
-# Import validation layer
 from core.validation import Validation
 
-# Import message classes
-from ui.messages import BenchmarkProgress, BenchmarkCompletion, BatchBenchmarkProgress, BatchBenchmarkCompletion, CooldownMessage
+from ui.messages import (
+    BatchBenchmarkCompletion,
+    BatchBenchmarkProgress,
+    BenchmarkCompletion,
+    BenchmarkProgress,
+    CooldownMessage,
+)
+from ui.settings_keys import ACTIVE_PROFILE_SETTING_KEY
+from ui.shared import app_gradient_ramp, colorize_text_gradient, WowFactorHeader
 
 from .base_screen import BaseScreen
+from .confirmation import ConfirmModal
 
 _validation = Validation()
 
@@ -30,537 +76,622 @@ _validation = Validation()
 def _set_progress_eta_visibility(progress_bar: ProgressBar, visible: bool) -> None:
     """Show or hide a ProgressBar's ETA label.
 
-    Textual consumes ``show_eta`` only while ``compose()`` runs, so assigning the
-    attribute after mount does not change the rendered DOM. To honor the
-    visible/hidden ETA intent we toggle the ``#eta`` sub-widget directly.
+    Textual consumes ``show_eta`` only while ``compose()`` runs, so assigning
+    the attribute after mount does not change the rendered DOM; the ``#eta``
+    sub-widget is toggled directly (verified in R-14's progress-bar fix).
     """
     progress_bar.show_eta = visible
     try:
         progress_bar.query_one("#eta").display = visible
     except Exception:
-        # ETA label was not composed (show_eta=False at mount): nothing to toggle.
         pass
 
 
-class RunSingleBenchmarkScreen(BaseScreen):
+class BenchmarkScreen(BaseScreen):
+    """Run a benchmark: SINGLE or BATCH, honest progress, one result display."""
+
     BINDINGS = [
-        ("b", "go_back", "Back to Main Menu"),
-        ("q", "quit_app", "Quit"),
+        Binding("ctrl+s", "start_benchmark", "Start"),
+        Binding("ctrl+x", "stop_benchmark", "Stop"),
     ]
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._mode = "single"  # "single" | "batch"
+        self._run_active = False
+        self._stop_event: threading.Event | None = None
+        self._total_runs = 0
+
+    # ------------------------------------------------------------------ UI
 
     def compose(self) -> ComposeResult:
         with VerticalScroll(classes="run-benchmark-screen"):
             yield WowFactorHeader(id="app-header")
-            yield Static(colorize_text_gradient("RUN NEW BENCHMARK", app_gradient_ramp(self.app)), classes="title")
-            yield Static("Enter test duration in seconds (minimum 1):", classes="form-label")
-            yield Input(value="15", placeholder="Duration (seconds)", id="duration_input", type="integer", classes="form-input")
+            yield Static(
+                colorize_text_gradient("RUN BENCHMARK", app_gradient_ramp(self.app)),
+                classes="title",
+            )
+            yield Static("", id="profile_display", classes="form-label")
+
+            with RadioSet(id="run_mode", compact=True):
+                yield RadioButton("SINGLE", id="mode_single", value=True)
+                yield RadioButton("BATCH", id="mode_batch")
+
+            yield Static("Duration per run (seconds, minimum 1):", classes="form-label")
+            yield Input(value="15", placeholder="Duration (seconds)",
+                        id="duration_input", type="integer", classes="form-input")
             yield Static("", id="duration_error", classes="validation-error")
-            yield Static(f"Number of Threads (Max: {multiprocessing.cpu_count()}):", classes="form-label")
-            yield Input(value="1", placeholder="Threads", id="threads_input", type="integer", classes="form-input")
+            yield Static(
+                f"Threads (max: {multiprocessing.cpu_count()}):", classes="form-label"
+            )
+            yield Input(value="1", placeholder="Threads",
+                        id="threads_input", type="integer", classes="form-input")
             yield Static("", id="threads_error", classes="validation-error")
+
+            # Batch-only config (revealed by the mode toggle; hidden in the
+            # default SINGLE mode by on_mount — `display` is a post-mount
+            # reactive, NOT a constructor kwarg).
+            yield Static("Number of batch runs (2-100):",
+                         id="batch_runs_label", classes="form-label")
+            yield Input(value="5", placeholder="Batch Runs (2-100)",
+                        id="batch_runs_input", type="integer",
+                        classes="form-input")
+            yield Static("", id="batch_runs_error", classes="validation-error")
+            yield Static("Cooldown between runs (seconds, 0-300):",
+                         id="cooldown_label", classes="form-label")
+            yield Input(value="5", placeholder="Cooldown (seconds)",
+                        id="cooldown_input", type="integer",
+                        classes="form-input")
+            yield Static("", id="cooldown_error", classes="validation-error")
+
             with Horizontal(classes="action-buttons"):
-                yield Button("Start", id="start_benchmark", variant="primary", classes="action-btn")
-                yield Button("Stop", id="stop_benchmark", variant="error", disabled=True, classes="action-btn")
-            yield Static("Progress: Ready to start...", id="progress_display")
+                yield Button("Start", id="start_benchmark", variant="primary")
+                yield Button("Stop", id="stop_benchmark", variant="error",
+                             disabled=True)
+
+            yield Static("Ready to start.", id="run_status")
+            yield Static("", id="run_counter_display")
             yield ProgressBar(id="benchmark_progress", show_eta=True)
-            yield Static("", id="result_summary_display", classes="result-summary")
-            yield DataTable(id="result_table", zebra_stripes=True)
+            yield Static("", id="cooldown_display")
+
+            # ONE result display per mode (D8/D9): headline OR per-run table.
+            yield Static("", id="result_summary_display",
+                         classes="result-summary")
+            yield DataTable(id="batch_result_table", zebra_stripes=True)
+
+            # Workload failure panel (never a bare toast).
+            yield Static("", id="error_panel", classes="validation-error")
+            yield Button("Run Again", id="run_again_btn", variant="primary")
+
             with Horizontal(classes="action-buttons"):
-                yield Button("Back", id="back_to_main_menu", variant="default", classes="action-btn")
+                yield Button("Back", id="back_to_main_menu", variant="default")
         yield Footer()
+
+    # ------------------------------------------------------------- mounting
 
     def on_mount(self) -> None:
         self.query_one("#app-header", WowFactorHeader).update_title("BENCHMARK")
-        self.query_one("#stop_benchmark", Button).display = False
-        self.query_one("#result_summary_display", Static).display = False
-        self.query_one("#benchmark_progress", ProgressBar).display = False
-        self.query_one("#result_table", DataTable).display = False
-        self._benchmark_duration = 0  # Track duration for progress bar
+        # Initial visibility: batch config + per-run table + stop/run-again are
+        # hidden until the mode toggle / run state reveals them.
+        for widget_id in ("batch_runs_label", "batch_runs_input",
+                          "cooldown_label", "cooldown_input",
+                          "stop_benchmark", "benchmark_progress",
+                          "cooldown_display", "result_summary_display",
+                          "batch_result_table", "run_again_btn"):
+            self.query_one(f"#{widget_id}").display = False
+        self._prefill_from_config()
+
+    def _prefill_from_config(self) -> None:
+        """R-11: prefill from the ACTIVE profile, else config defaults.
+
+        The old screens hardcoded ``value="15"``/``"1"``/``"5"`` regardless of
+        any saved profile; the active-profile setting was decorative (D5).
+        """
+        config = getattr(self.app, "config_manager", None)
+        if config is None:
+            from core.config import config_manager as config  # type: ignore[no-redef]
+
+        active = config.get_setting(ACTIVE_PROFILE_SETTING_KEY)
+        profile = (
+            config.get_profile(active) if isinstance(active, str) else None
+        )
+        if profile is not None:
+            defaults = profile.defaults
+            label = f"PROFILE: {profile.name}"
+        else:
+            defaults = config.get_defaults()
+            label = "PROFILE: none — using default settings"
+
+        self.query_one("#profile_display", Static).update(label)
+        self.query_one("#duration_input", Input).value = str(defaults.duration)
+        self.query_one("#threads_input", Input).value = str(defaults.num_threads)
+        self.query_one("#batch_runs_input", Input).value = str(defaults.batch_runs)
+        self.query_one("#cooldown_input", Input).value = str(
+            defaults.cooldown_seconds
+        )
+
+    # ----------------------------------------------------------- mode toggle
+
+    @on(RadioSet.Changed, "#run_mode")
+    def _on_mode_changed(self, event: RadioSet.Changed) -> None:
+        event.stop()
+        self._mode = "batch" if event.pressed.id == "mode_batch" else "single"
+        batch = self._mode == "batch"
+        for widget_id in ("batch_runs_label", "batch_runs_input", "batch_runs_error",
+                          "cooldown_label", "cooldown_input", "cooldown_error"):
+            self.query_one(f"#{widget_id}", (Static, Input)).display = batch
+
+    # --------------------------------------------------------- inline errors
 
     def _show_inline_error(self, widget_id: str, message: str) -> None:
-        # R-14: toggle the `.visible` CLASS (display:none + .visible{display:block}
-        # in styles.tcss), not the `.display` attribute. The old attribute toggle
-        # fought `visibility: hidden` in the CSS and left every inline error on
-        # this screen written but invisible (verified at runtime). No hardcoded
-        # [red] markup either — the color comes from the $color-error token.
+        # R-14 pattern: toggle the `.visible` CLASS (display:none +
+        # .visible{display:block} in styles.tcss) — the old `.display` toggle
+        # fought `visibility: hidden` and left errors invisible.
         error = self.query_one(f"#{widget_id}", Static)
         error.update(message)
         error.add_class("visible")
 
-    def _clear_inline_error(self, widget_id: str) -> None:
-        error = self.query_one(f"#{widget_id}", Static)
-        error.update("")
-        error.remove_class("visible")
+    def _clear_inline_errors(self) -> None:
+        for widget_id in ("duration_error", "threads_error", "batch_runs_error",
+                          "cooldown_error"):
+            error = self.query_one(f"#{widget_id}", Static)
+            error.update("")
+            error.remove_class("visible")
 
-    def action_go_back(self) -> None:
-        self.navigation.go_back()
+    def _hide_error_panel(self) -> None:
+        panel = self.query_one("#error_panel", Static)
+        panel.update("")
+        panel.remove_class("visible")
+        self.query_one("#run_again_btn", Button).display = False
 
-    def on_button_pressed(self, event: Button.Pressed) -> None:
-        if event.button.id == "start_benchmark":
-            self.start_benchmark_run()
-        elif event.button.id == "stop_benchmark":
-            self.stop_benchmark_run()
-            event.stop()
-        elif event.button.id == "back_to_main_menu":
-            self.action_go_back()
-            event.stop()
-        elif event.button.id == "quit_app":
-            self.app.exit() # Allow quitting from this screen too
-            event.stop()
+    # --------------------------------------------------------------- start
 
-    def start_benchmark_run(self) -> None:
-        duration_input_widget = self.query_one("#duration_input", Input)
-        threads_input_widget = self.query_one("#threads_input", Input)
-        duration_str = duration_input_widget.value
-        threads_str = threads_input_widget.value
+    @on(Button.Pressed, "#start_benchmark")
+    def _handle_start(self, event: Button.Pressed) -> None:
+        event.stop()
+        self.action_start_benchmark()
 
-        # Clear any previous inline errors
-        self._clear_inline_error("duration_error")
-        self._clear_inline_error("threads_error")
+    @on(Button.Pressed, "#stop_benchmark")
+    def _handle_stop(self, event: Button.Pressed) -> None:
+        event.stop()
+        self.action_stop_benchmark()
 
-        # Validate duration
-        duration, dur_err = _validation.validate_duration(duration_str)
+    @on(Button.Pressed, "#run_again_btn")
+    def _handle_run_again(self, event: Button.Pressed) -> None:
+        event.stop()
+        self._hide_error_panel()
+        self.action_start_benchmark()
+
+    @on(Button.Pressed, "#back_to_main_menu")
+    def _handle_back(self, event: Button.Pressed) -> None:
+        event.stop()
+        self.action_go_back()
+
+    def action_start_benchmark(self) -> None:
+        """ctrl+s / Start — validate, then launch the threaded worker."""
+        if self._run_active:
+            return
+        self._clear_inline_errors()
+        self._hide_error_panel()
+
+        duration, dur_err = _validation.validate_duration(
+            self.query_one("#duration_input", Input).value
+        )
         if dur_err:
             self._show_inline_error("duration_error", dur_err)
             return
-
-        # Validate threads
-        num_threads, thr_err = _validation.validate_threads(threads_str)
+        num_threads, thr_err = _validation.validate_threads(
+            self.query_one("#threads_input", Input).value
+        )
         if thr_err:
             self._show_inline_error("threads_error", thr_err)
             return
 
-        is_infinite = False
+        num_batch_runs = 1
+        cooldown = 0
+        if self._mode == "batch":
+            num_batch_runs, runs_err = _validation.validate_batch_runs(
+                self.query_one("#batch_runs_input", Input).value
+            )
+            if runs_err:
+                self._show_inline_error("batch_runs_error", runs_err)
+                return
+            cooldown = self._validate_cooldown()
+            if cooldown is None:
+                return
 
-        # Track duration for meaningful progress bar
-        self._benchmark_duration = duration
-        self._benchmark_is_infinite = is_infinite
+        self._run_active = True
+        self._stop_event = threading.Event()
+        self._total_runs = num_batch_runs
 
-        self.query_one("#start_benchmark", Button).disabled = True
-        self.query_one("#stop_benchmark", Button).disabled = False
-        self.query_one("#stop_benchmark", Button).display = True
+        start = self.query_one("#start_benchmark", Button)
+        stop = self.query_one("#stop_benchmark", Button)
+        start.disabled = True
+        stop.disabled = False
+        stop.display = True
         self.query_one("#back_to_main_menu", Button).disabled = True
         self.query_one("#result_summary_display", Static).display = False
-        self.query_one("#result_table", DataTable).display = False
-        self.query_one("#progress_display", Static).update("Benchmark started...")
-        self.query_one("#benchmark_progress", ProgressBar).display = True
+        self.query_one("#batch_result_table", DataTable).display = False
 
-        # Set progress bar mode: indeterminate for infinite, time-based for finite
+        status = self.query_one("#run_status", Static)
         pb = self.query_one("#benchmark_progress", ProgressBar)
-        if is_infinite:
-            # Indeterminate bar: total=None renders the animated bar with no ETA.
-            pb.update(total=None)
-            _set_progress_eta_visibility(pb, visible=False)
+        if self._mode == "batch":
+            status.update(f"Starting batch of {num_batch_runs} runs…")
+            self.query_one("#run_counter_display", Static).update(
+                f"RUN 0/{num_batch_runs}"
+            )
+            # Determinate bar over RUNS (D16: the infinite/indeterminate
+            # branch is deleted — no UI exposes it).
+            pb.update(total=num_batch_runs, progress=0)
+            _set_progress_eta_visibility(pb, visible=True)
         else:
-            # Determinate bar: total=duration gives a real percentage and ETA.
+            status.update("Benchmark started…")
+            self.query_one("#run_counter_display", Static).update("")
             pb.update(total=duration, progress=0)
             _set_progress_eta_visibility(pb, visible=True)
+        pb.display = True
+        self.query_one("#cooldown_display", Static).display = False
 
-        self.benchmark_worker = self.run_worker(
-            lambda: self._benchmark_worker_function(duration, is_infinite, num_threads),
-            thread=True,  # Sync function requires thread=True
-            group="benchmark_workers",
+        if self._mode == "batch":
+            self.run_worker(
+                lambda: self._batch_worker(
+                    num_batch_runs, duration, num_threads, cooldown
+                ),
+                thread=True,
+                group="benchmark_workers",
+            )
+        else:
+            self.run_worker(
+                lambda: self._single_worker(duration, num_threads),
+                thread=True,
+                group="benchmark_workers",
+            )
+
+    def _validate_cooldown(self) -> int | None:
+        raw = self.query_one("#cooldown_input", Input).value
+        try:
+            cooldown = int(raw)
+        except (ValueError, TypeError):
+            self._show_inline_error("cooldown_error", f"'{raw}' is not a valid integer.")
+            return None
+        if cooldown < 0 or cooldown > 300:
+            self._show_inline_error(
+                "cooldown_error", "Cooldown must be between 0 and 300 seconds."
+            )
+            return None
+        return cooldown
+
+    # ----------------------------------------------------------------- stop
+
+    def action_stop_benchmark(self) -> None:
+        """ctrl+x / Stop — set the COOPERATIVE event (V13: worker.cancel()
+        cannot stop a running Python thread)."""
+        if self._run_active and self._stop_event is not None:
+            self._stop_event.set()
+            self.query_one("#run_status", Static).update("Stopping…")
+            self.query_one("#stop_benchmark", Button).disabled = True
+
+    # -------------------------------------------------------------- workers
+
+    def _single_worker(self, duration: float, num_threads: int) -> None:
+        def progress_callback(total_ops: int, current_time: float,
+                              start_time: float) -> None:
+            elapsed = current_time - start_time
+            ops_per_second = total_ops / elapsed if elapsed > 0 else 0.0
+            self.post_message(
+                BenchmarkProgress(total_ops, ops_per_second, elapsed)
+            )
+
+        try:
+            result = execute_single_benchmark_run(
+                duration, False, num_threads, progress_callback,
+                stop_event=self._stop_event,
+            )
+        except Exception as exc:
+            error_msg = (
+                f"Benchmark worker failed unexpectedly: {type(exc).__name__}: {exc}"
+            )
+            logging.error(error_msg, exc_info=True)
+            cause = exc.__cause__
+            if cause is not None:
+                friendly = (
+                    f"Benchmark failed due to {type(cause).__name__}: {cause}"
+                )
+            else:
+                friendly = (
+                    "Benchmark worker encountered an unexpected error. "
+                    "Check the logs for details."
+                )
+            self.post_message(
+                BenchmarkCompletion(
+                    {"error": str(exc), "message": friendly,
+                     "error_type": type(exc).__name__},
+                    interrupted=False,
+                    failed=True,
+                )
+            )
+            return
+
+        interrupted = bool(result.get("interrupted")) if isinstance(result, dict) else False
+        self.post_message(BenchmarkCompletion(result, interrupted=interrupted))
+
+    def _batch_worker(self, num_batch_runs: int, duration: float,
+                      num_threads: int, cooldown: int) -> None:
+        all_results = []
+        stop_event = self._stop_event
+        i = 0  # bound before the loop so the except-branch log is always safe
+        try:
+            for i in range(1, num_batch_runs + 1):
+                if stop_event is not None and stop_event.is_set():
+                    self.post_message(
+                        BatchBenchmarkCompletion(all_results, num_batch_runs,
+                                                 interrupted=True)
+                    )
+                    return
+
+                self.post_message(BatchBenchmarkProgress(i, num_batch_runs, 0, 0.0))
+
+                def progress_callback(total_ops: int, current_time: float,
+                                      start_time: float, _run: int = i) -> None:
+                    elapsed = current_time - start_time
+                    ops_per_second = total_ops / elapsed if elapsed > 0 else 0.0
+                    self.post_message(
+                        BatchBenchmarkProgress(_run, num_batch_runs,
+                                               total_ops, ops_per_second)
+                    )
+
+                result = execute_single_benchmark_run(
+                    duration, False, num_threads, progress_callback,
+                    stop_event=stop_event,
+                )
+                if isinstance(result, dict) and result.get("interrupted"):
+                    self.post_message(
+                        BatchBenchmarkCompletion(all_results, num_batch_runs,
+                                                 interrupted=True)
+                    )
+                    return
+                all_results.append(result)
+
+                if i < num_batch_runs:
+                    stopped_during_cooldown = False
+                    for remaining in range(cooldown, 0, -1):
+                        if stop_event is not None and stop_event.is_set():
+                            stopped_during_cooldown = True
+                            break
+                        self.post_message(
+                            CooldownMessage(i, num_batch_runs, remaining)
+                        )
+                        # R-10: Event.wait replaces asyncio.sleep — the
+                        # cooldown is interruptible by the cooperative stop.
+                        if stop_event is not None and stop_event.wait(1.0):
+                            stopped_during_cooldown = True
+                            break
+                    if stopped_during_cooldown:
+                        self.post_message(
+                            BatchBenchmarkCompletion(all_results, num_batch_runs,
+                                                     interrupted=True)
+                        )
+                        return
+        except Exception as exc:
+            logging.error(
+                "Batch benchmark worker failed during run %d: %s: %s",
+                i, type(exc).__name__, exc, exc_info=True,
+            )
+            self.post_message(
+                BatchBenchmarkCompletion(all_results, num_batch_runs,
+                                         interrupted=True)
+            )
+            return
+
+        self.post_message(
+            BatchBenchmarkCompletion(all_results, num_batch_runs,
+                                     interrupted=False)
         )
 
-    def stop_benchmark_run(self) -> None:
-        if hasattr(self, 'benchmark_worker') and self.benchmark_worker.is_running:
-            self.benchmark_worker.cancel() # This will raise WorkerCancelled on the worker thread
-            self.query_one("#progress_display", Static).update("Stopping benchmark (please wait)...")
-
-    def _benchmark_worker_function(self, duration: float, is_infinite: bool, num_threads: int):
-        total_ops = 0
-        ops_per_second = 0.0
-        try:
-            def progress_callback(current_total_ops: int, current_time: float, start_time: float):
-                # Check for cancellation
-                if hasattr(self, 'benchmark_worker') and self.benchmark_worker.is_cancelled:
-                    raise WorkerCancelled()
-
-                nonlocal total_ops, ops_per_second
-                total_ops = current_total_ops
-                elapsed_time = current_time - start_time
-                ops_per_second = total_ops / elapsed_time if elapsed_time > 0 else 0
-                self.post_message(BenchmarkProgress(total_ops, ops_per_second, elapsed_time))
-
-            result = execute_single_benchmark_run(duration, is_infinite, num_threads, progress_callback)
-            self.post_message(BenchmarkCompletion(result))
-        except Exception as e:
-            # Check specifically for WorkerCancelled exception from Textual
-            if isinstance(e, WorkerCancelled):
-                logging.info("Benchmark worker was cancelled by user.")
-                self.post_message(BenchmarkCompletion({"message": "Benchmark interrupted by user."}, interrupted=True))
-            else:
-                # Log detailed error information for debugging
-                error_msg = f"Benchmark worker failed unexpectedly: {type(e).__name__}: {str(e)}"
-                logging.error(error_msg, exc_info=True)
-                
-                # Provide a more user-friendly message that includes the specific error type
-                if hasattr(e, '__cause__') and e.__cause__:
-                    cause_type = type(e.__cause__).__name__
-                    cause_msg = str(e.__cause__)
-                    friendly_error = f"Benchmark failed due to {cause_type}: {cause_msg}"
-                else:
-                    friendly_error = "Benchmark worker encountered an unexpected error. Please check the logs for details."
-                
-                self.post_message(BenchmarkCompletion({"error": str(e), "message": friendly_error, "error_type": type(e).__name__}, interrupted=True))
+    # ------------------------------------------------------- message handlers
 
     def on_benchmark_progress(self, message: BenchmarkProgress) -> None:
-        self.query_one("#progress_display", Static).update(
-            f"Progress: [green]Ops: {format_large_number(message.total_ops)}[/green] "
-            f"| [yellow]Ops/sec: {format_large_number(message.ops_per_second)}[/yellow]"
+        self.query_one("#run_status", Static).update(
+            f"Ops: {format_large_number(message.total_ops)} | "
+            f"Ops/sec: {format_large_number(message.ops_per_second)}"
         )
+        pb = self.query_one("#benchmark_progress", ProgressBar)
+        duration = 0
         try:
-            pb = self.query_one("#benchmark_progress", ProgressBar)
-            if getattr(self, '_benchmark_is_infinite', False):
-                # Indeterminate: animate with no ETA
-                _set_progress_eta_visibility(pb, visible=False)
-            else:
-                # Time-based progress using elapsed vs total duration
-                duration = getattr(self, '_benchmark_duration', 0)
-                if duration > 0:
-                    pb.update(total=duration, progress=min(message.elapsed_time, duration))
-                    _set_progress_eta_visibility(pb, visible=True)
-            pb.display = True
-        except Exception:
+            duration = float(self.query_one("#duration_input", Input).value)
+        except (ValueError, TypeError):
             pass
+        if duration > 0:
+            pb.update(total=duration, progress=min(message.elapsed_time, duration))
+        pb.display = True
 
     def on_benchmark_completion(self, message: BenchmarkCompletion) -> None:
-        result_data = message.result_data
-        status_message = "Benchmark completed!"
-        if message.interrupted:
-            status_message = "[orange_red1]Benchmark stopped prematurely![/orange_red1]"
-            if "message" in result_data:
-                status_message += f"\n[red]{result_data['message']}[/red]"
-            elif "error" in result_data:
-                error_type = result_data.get('error_type', 'Unknown')
-                error_msg = result_data.get('error', '')
-                status_message += f"\nError: [red]{error_type}: {error_msg}[/red]"
-
-        if message.interrupted:
-            self.navigation.notify("Benchmark stopped prematurely!", type="warning")
-        else:
-            self.navigation.notify("Benchmark completed successfully!", type="success")
-
-        # R-03: parse the success payload through the typed contract. The
-        # interrupted/error branches above keep reading the raw payload — that
-        # is an error-message contract, not a benchmark-result record.
-        result = parse_result(result_data) if not message.interrupted else None
-
-        if not message.interrupted:
-            self.navigation.notify(
-                f"Benchmark complete: {format_large_number(result.ops_per_second if result is not None else 0)} ops/sec",
-                type="SUCCESS"
-            )
-        self.query_one("#start_benchmark", Button).disabled = False
-        self.query_one("#stop_benchmark", Button).disabled = True
-        self.query_one("#stop_benchmark", Button).display = False
+        """ONE result display + ONE notify (D8/D9 + the duplicate-toast fix)."""
+        self._run_active = False
+        self._stop_event = None
+        start = self.query_one("#start_benchmark", Button)
+        stop = self.query_one("#stop_benchmark", Button)
+        start.disabled = False
+        stop.disabled = True
+        stop.display = False
         self.query_one("#back_to_main_menu", Button).disabled = False
         try:
             self.query_one("#benchmark_progress", ProgressBar).display = False
         except Exception:
             pass
-
-        if result is not None:
-            summary_text = (
-                f"[neon-green-rank]Total Operations: [green]{format_large_number(result.total_operations)}[/green]\n"
-                f"[neon-green-rank]Operations Per Second: [green]{format_large_number(result.ops_per_second)}[/green]\n"
-                f"[neon-green-rank]Duration: [green]{result.duration_seconds:.2f}s[/green]\n"
-                f"[neon-green-rank]Threads: [green]{result.num_threads}[/green]\n"
-                f"[neon-green-rank]CPU: [green]{result.cpu_model} @ {result.frequency}[/green]\n"
-                f"[neon-green-rank]Platform: [green]{result.platform}[/green]\n"
-                f"[neon-green-rank]Results file: [blue]{result.file_path}[/blue]"
-            )
-        else:
-            summary_text = "[red]Benchmark failed or produced no results.[/red]"
-            if message.interrupted and "message" not in result_data:
-                summary_text = "[red]Benchmark was interrupted or failed to produce complete results.[/red]"
-
-        self.query_one("#result_summary_display", Static).update(summary_text)
-        self.query_one("#result_summary_display", Static).display = True
-
-        # Populate structured DataTable with key metrics (replaces raw JSON Markdown)
-        table = self.query_one("#result_table", DataTable)
-        table.clear()
-        table.add_columns("Metric", "Value")
-        if result is not None:
-            rows = [
-                ("Total Operations", format_large_number(result.total_operations)),
-                ("Ops/Second", format_large_number(result.ops_per_second)),
-                ("Duration", f"{result.duration_seconds:.2f}s"),
-                ("Threads", str(result.num_threads)),
-                ("CPU Model", result.cpu_model or "N/A"),
-                ("CPU Freq", result.frequency or "N/A"),
-                ("Platform", result.platform or "N/A"),
-                ("Results File", result.file_path or "N/A"),
-            ]
-            for label, value in rows:
-                table.add_row(label, value)
-        else:
-            table.add_row("Status", "[red]No valid results[/red]")
-        table.display = True
-
-
-class RunBatchBenchmarkScreen(BaseScreen):
-    BINDINGS = [
-        ("b", "go_back", "Back to Main Menu"),
-        ("q", "quit_app", "Quit"),
-    ]
-
-    def compose(self) -> ComposeResult:
-        with VerticalScroll(classes="run-benchmark-screen"):
-            yield WowFactorHeader(id="app-header")
-            yield Static(colorize_text_gradient("RUN BATCH BENCHMARK", app_gradient_ramp(self.app)), classes="title")
-            yield Static("Number of batch runs (2-100):", classes="form-label")
-            yield Input(value="5", placeholder="Batch Runs (2-100)", id="batch_runs_input", type="integer", classes="form-input")
-            yield Static("", id="batch_runs_error", classes="validation-error")
-            yield Static("Number of threads (default: 1):", classes="form-label")
-            yield Input(value="1", placeholder="Number of threads", id="num_threads_input", type="integer", classes="form-input")
-            yield Static("", id="num_threads_error", classes="validation-error")
-            yield Static("Duration for each run in seconds (minimum 1):", classes="form-label")
-            yield Input(value="15", placeholder="Duration (seconds)", id="duration_input", type="integer", classes="form-input")
-            yield Static("", id="batch_duration_error", classes="validation-error")
-            with Horizontal(classes="action-buttons"):
-                yield Button("Start Batch", id="start_batch_benchmark", variant="primary", classes="action-btn")
-                yield Button("Stop Batch", id="stop_batch_benchmark", variant="error", disabled=True, classes="action-btn")
-            yield Static("Current Batch: Ready to start...", id="batch_number_display")
-            yield Static("Progress: Ready for run 1...", id="progress_display")
-            yield ProgressBar(id="batch_progress", show_eta=True)
-            yield Static("", id="cooldown_display")
-            yield Static("", id="batch_summary_display", classes="result-summary")
-            yield DataTable(id="batch_result_table", zebra_stripes=True)
-            with Horizontal(classes="action-buttons"):
-                yield Button("Back", id="back_to_main_menu", variant="default", classes="action-btn")
-        yield Footer()
-
-    def on_mount(self) -> None:
-        self.query_one("#app-header", WowFactorHeader).update_title("BATCH BENCHMARK")
-        self.query_one("#stop_batch_benchmark", Button).display = False
-        self.query_one("#batch_summary_display", Static).display = False
-        self.query_one("#batch_result_table", DataTable).display = False
-        self.query_one("#cooldown_display", Static).display = False
-        self.query_one("#batch_progress", ProgressBar).display = False
-        self._total_batch_runs = 0  # Track total for progress bar
-
-    def _show_inline_error(self, widget_id: str, message: str) -> None:
-        # R-14: same class-toggle pattern as RunSingleBenchmarkScreen (see
-        # there for the bug this replaces: `.display` toggle vs
-        # `visibility: hidden` => invisible inline errors).
-        error = self.query_one(f"#{widget_id}", Static)
-        error.update(message)
-        error.add_class("visible")
-
-    def _clear_inline_error(self, widget_id: str) -> None:
-        error = self.query_one(f"#{widget_id}", Static)
-        error.update("")
-        error.remove_class("visible")
-
-    def action_go_back(self) -> None:
-        self.navigation.go_back()
-
-    def on_button_pressed(self, event: Button.Pressed) -> None:
-        if event.button.id == "start_batch_benchmark":
-            self.start_batch_benchmark()
-            event.stop()
-        elif event.button.id == "stop_batch_benchmark":
-            self.stop_batch_benchmark()
-            event.stop()
-        elif event.button.id == "back_to_main_menu":
-            self.action_go_back()
-            event.stop()
-        elif event.button.id == "quit_app":
-            self.app.exit()
-            event.stop()
-
-    def start_batch_benchmark(self) -> None:
-        batch_runs_input = self.query_one("#batch_runs_input", Input)
-        duration_input = self.query_one("#duration_input", Input)
-
-        # Clear any previous inline errors
-        self._clear_inline_error("batch_runs_error")
-        self._clear_inline_error("num_threads_error")
-        self._clear_inline_error("batch_duration_error")
-
-        # Validate batch runs
-        num_batch_runs, runs_err = _validation.validate_batch_runs(batch_runs_input.value)
-        if runs_err:
-            self._show_inline_error("batch_runs_error", runs_err)
-            return
-
-        # Validate duration per run
-        duration_per_run, dur_err = _validation.validate_duration(duration_input.value)
-        if dur_err:
-            self._show_inline_error("batch_duration_error", dur_err)
-            return
-
-        # Validate thread count
-        num_threads_input = self.query_one("#num_threads_input", Input)
-        num_threads, thr_err = _validation.validate_threads(num_threads_input.value)
-        if thr_err:
-            self._show_inline_error("num_threads_error", thr_err)
-            return
-
-        self.query_one("#start_batch_benchmark", Button).disabled = True
-        self.query_one("#stop_batch_benchmark", Button).disabled = False
-        self.query_one("#stop_batch_benchmark", Button).display = True
-        self.query_one("#back_to_main_menu", Button).disabled = True
-        self.query_one("#batch_summary_display", Static).display = False
-        self.query_one("#batch_result_table", DataTable).display = False
+        self.query_one("#run_counter_display", Static).update("")
         self.query_one("#cooldown_display", Static).display = False
 
-        self._total_batch_runs = num_batch_runs
+        status = self.query_one("#run_status", Static)
+        summary = self.query_one("#result_summary_display", Static)
 
-        self.query_one("#batch_number_display", Static).update(f"Current Batch: Starting {num_batch_runs} runs...")
-        self.query_one("#progress_display", Static).update("Progress: Initializing...")
-        pb = self.query_one("#batch_progress", ProgressBar)
-        pb.update(total=num_batch_runs, progress=0)
-        _set_progress_eta_visibility(pb, visible=True)
+        if getattr(message, "failed", False):
+            # Workload failure: inline panel + Run Again, never a bare toast.
+            text = message.result_data.get("message", "Benchmark failed.")
+            self._show_inline_error("error_panel", f"✘ RUN FAILED — {text}")
+            self.query_one("#run_again_btn", Button).display = True
+            self.app.notify(f"Benchmark failed: {text}", severity="error", timeout=10)
+            status.update("Run failed.")
+            return
+
+        if message.interrupted:
+            status.update("Stopped — no results saved.")
+            self.app.notify("Benchmark stopped — no results saved.",
+                            severity="warning")
+            return
+
+        # Success: parse through the typed contract; headline ONLY (no table —
+        # the table is the batch display; showing both was the D8 duplication).
+        result = parse_result(message.result_data)
+        if result is None:
+            status.update("Completed, but the result could not be parsed.")
+            self.app.notify("Benchmark produced no valid results.",
+                            severity="error")
+            return
+
+        self.app.notify(
+            f"Benchmark complete: {format_large_number(result.ops_per_second)} ops/sec",
+            severity="success",
+        )
+        status.update("Complete.")
+        summary.update(
+            f"✔ RUN COMPLETE\n"
+            f"Score: {format_large_number(result.ops_per_second)} ops/sec\n"
+            f"Operations: {format_large_number(result.total_operations)}\n"
+            f"Duration: {result.duration_seconds:.2f}s · Threads: {result.num_threads}\n"
+            f"CPU: {result.cpu_model} @ {result.frequency}\n"
+            f"Platform: {result.platform}\n"
+            f"Results file: {result.file_path}"
+        )
+        summary.display = True
+
+    def on_batch_benchmark_progress(self, message: BatchBenchmarkProgress) -> None:
+        self.query_one("#run_counter_display", Static).update(
+            f"RUN {message.batch_run_number}/{message.total_batch_runs}"
+        )
+        self.query_one("#run_status", Static).update(
+            f"Ops: {format_large_number(message.total_ops)} | "
+            f"Ops/sec: {format_large_number(message.ops_per_second)}"
+        )
+        self.query_one("#cooldown_display", Static).display = False
+        pb = self.query_one("#benchmark_progress", ProgressBar)
+        total = self._total_runs or message.total_batch_runs
+        pb.update(total=total, progress=message.batch_run_number - 1)
         pb.display = True
 
-        self.batch_worker_instance = self.run_worker(
-            lambda: self._batch_benchmark_worker_function(num_batch_runs, duration_per_run, num_threads),
-            # thread=True removed - async functions run in main event loop
-            group="batch_benchmark_workers",
-        )
-
-    def stop_batch_benchmark(self) -> None:
-        if hasattr(self, 'batch_worker_instance') and self.batch_worker_instance.is_running:
-            self.batch_worker_instance.cancel()
-            self.query_one("#progress_display", Static).update("Stopping batch benchmark (please wait)...")
-
-    async def _batch_benchmark_worker_function(self, num_batch_runs: int, duration_per_run: int, num_threads: int = 1, cooldown_duration: int = 5):
-        all_results = []
-        try:
-            for i in range(1, num_batch_runs + 1):
-                # Check for cancellation before starting run
-                if hasattr(self, 'batch_worker_instance') and self.batch_worker_instance.is_cancelled:
-                    raise WorkerCancelled()
-
-                self.post_message(BatchBenchmarkProgress(i, num_batch_runs, 0, 0.0))
-                # Removed unsafe UI update: self.query_one("#progress_display", Static).update(...)
-                
-                current_run_ops = 0
-                current_run_ops_per_second = 0.0
-                
-                def progress_callback(total_ops: int, current_time: float, start_time: float):
-                    # Check for cancellation during run
-                    if hasattr(self, 'batch_worker_instance') and self.batch_worker_instance.is_cancelled:
-                        raise WorkerCancelled()
-
-                    nonlocal current_run_ops, current_run_ops_per_second
-                    current_run_ops = total_ops
-                    elapsed = current_time - start_time
-                    current_run_ops_per_second = total_ops / elapsed if elapsed > 0 else 0.0
-                    self.post_message(BatchBenchmarkProgress(i, num_batch_runs, current_run_ops, current_run_ops_per_second))
-                
-                result = execute_single_benchmark_run(duration_per_run, False, num_threads, progress_callback)
-                all_results.append(result)
-                
-                if i < num_batch_runs:
-                    for remaining_cooldown in range(cooldown_duration, 0, -1):
-                        # Check for cancellation during cooldown
-                        if hasattr(self, 'batch_worker_instance') and self.batch_worker_instance.is_cancelled:
-                            raise WorkerCancelled()
-
-                        self.post_message(CooldownMessage(i, num_batch_runs, remaining_cooldown))
-                        await asyncio.sleep(1)  # Non-blocking sleep in async worker
-                    
-                    # Update to 0 or clear message at end of cooldown if needed,
-                    # but next loop iteration will update progress immediately
-        except Exception as e:
-            # Check specifically for WorkerCancelled exception from Textual
-            if isinstance(e, WorkerCancelled):
-                logging.info("Batch benchmark worker was cancelled by user.")
-                self.post_message(BatchBenchmarkCompletion(all_results, num_batch_runs, interrupted=True))
-                return
-            else:
-                # Log detailed error information for debugging with run context
-                error_msg = f"Batch benchmark worker failed during run {i}: {type(e).__name__}: {str(e)}"
-                logging.error(error_msg, exc_info=True)
-                
-                # Provide a more user-friendly message that includes the specific error type and run number
-                if hasattr(e, '__cause__') and e.__cause__:
-                    cause_type = type(e.__cause__).__name__
-                    cause_msg = str(e.__cause__)
-                    friendly_error = f"Batch benchmark failed during run {i} due to {cause_type}: {cause_msg}"
-                else:
-                    friendly_error = f"Batch benchmark worker encountered an unexpected error on run {i}. Please check the logs for details."
-                
-                self.post_message(BatchBenchmarkCompletion(all_results, num_batch_runs, interrupted=True))
-                return
-        
-        self.post_message(BatchBenchmarkCompletion(all_results, num_batch_runs))
-    
-    def on_batch_benchmark_progress(self, message: BatchBenchmarkProgress) -> None:
-        self.query_one("#batch_number_display", Static).update(
-            f"BATCH RUN {message.batch_run_number} OF {message.total_batch_runs}"
-        )
-        self.query_one("#progress_display", Static).update(
-            f"Progress: [green]Ops: {format_large_number(message.total_ops)}[/green] | [yellow]Ops/sec: {format_large_number(message.ops_per_second)}[/yellow]"
-        )
-        self.query_one("#cooldown_display", Static).display = False
-        # Update progress bar with actual batch run count
-        try:
-            pb = self.query_one("#batch_progress", ProgressBar)
-            total_runs = getattr(self, '_total_batch_runs', message.total_batch_runs)
-            pb.update(total=total_runs, progress=message.batch_run_number - 1)
-            pb.display = True
-        except Exception:
-            pass
-
     def on_cooldown_message(self, message: CooldownMessage) -> None:
-        self.query_one("#cooldown_display", Static).update(
-            f"[yellow]Cooldown: {message.cooldown_seconds}s until next run (BATCH RUN {message.current_batch_run + 1} OF {message.total_batch_runs})...[/yellow]"
+        cooldown = self.query_one("#cooldown_display", Static)
+        cooldown.update(
+            f"Cooldown: {message.cooldown_seconds}s until next run "
+            f"(next: RUN {message.current_batch_run + 1} "
+            f"OF {message.total_batch_runs})…"
         )
-        self.query_one("#cooldown_display", Static).display = True
+        cooldown.display = True
 
     def on_batch_benchmark_completion(self, message: BatchBenchmarkCompletion) -> None:
-        # Show notification based on completion status
-        if message.interrupted:
-            self.navigation.notify("Batch interrupted. Not all runs completed.", type="warning")
-        else:
-            self.navigation.notify("Batch benchmark complete!", type="success")
-        
-        # Replace direct status updates with notifications for batch completion feedback
-        if not message.interrupted and message.results:
-            avg_ops_per_second = sum(r.get('ops_per_second', 0.0) for r in message.results) / len(message.results)
-            self.navigation.notify(f"Batch complete: {format_large_number(avg_ops_per_second)} ops/sec average", type="SUCCESS")
-        self.query_one("#start_batch_benchmark", Button).disabled = False
-        self.query_one("#stop_batch_benchmark", Button).disabled = True
-        self.query_one("#stop_batch_benchmark", Button).display = False
+        """Per-run DataTable (with AVERAGE row) + ONE notify."""
+        self._run_active = False
+        self._stop_event = None
+        start = self.query_one("#start_benchmark", Button)
+        start.disabled = False
+        stop = self.query_one("#stop_benchmark", Button)
+        stop.disabled = True
+        stop.display = False
         self.query_one("#back_to_main_menu", Button).disabled = False
         self.query_one("#cooldown_display", Static).display = False
         try:
-            self.query_one("#batch_progress", ProgressBar).display = False
+            self.query_one("#benchmark_progress", ProgressBar).display = False
         except Exception:
             pass
+        self.query_one("#run_counter_display", Static).update("")
 
-        summary_text = f"[neon-green-rank]Total {len(message.results)} runs completed.\n[/neon-green-rank]"
-        if message.results:
-            total_ops_sum = sum(r.get('total_operations', 0) for r in message.results)
-            avg_ops_per_second = sum(r.get('ops_per_second', 0.0) for r in message.results) / len(message.results) if message.results else 0.0
-            
-            summary_text += (
-                f"[neon-green-rank]Overall Average Operations Per Second: [green]{format_large_number(avg_ops_per_second)}[/green]\n"
-                f"[neon-green-rank]Combined Total Operations: [green]{format_large_number(total_ops_sum)}[/green]\n"
+        status = self.query_one("#run_status", Static)
+        table = self.query_one("#batch_result_table", DataTable)
+        table.clear(columns=True)
+        table.add_column("Run", key="run")
+        table.add_column("Ops/Second", key="ops")
+        table.add_column("Total Ops", key="total")
+        table.add_column("Duration", key="duration")
+
+        results = list(message.results)
+        for i, raw in enumerate(results, start=1):
+            parsed = parse_result(raw)
+            if parsed is None:
+                continue
+            table.add_row(
+                str(i),
+                format_large_number(parsed.ops_per_second),
+                format_large_number(parsed.total_operations),
+                f"{parsed.duration_seconds:.2f}s",
+            )
+
+        if results and table.row_count > 0:
+            parsed_results = [
+                parsed for parsed in (parse_result(r) for r in results)
+                if parsed is not None
+            ]
+            avg_ops = (
+                sum(r.ops_per_second for r in parsed_results) / len(parsed_results)
+                if parsed_results else 0.0
+            )
+            table.add_row(
+                "AVG", format_large_number(avg_ops), "—", "—"
+            )
+        table.display = True
+
+        if message.interrupted:
+            status.update(
+                f"Stopped after {len(results)}/{message.total_batch_runs} runs."
+            )
+            self.app.notify(
+                f"Batch stopped after {len(results)} of "
+                f"{message.total_batch_runs} runs.",
+                severity="warning",
+            )
+            return
+
+        if results:
+            parsed_results = [
+                parsed for parsed in (parse_result(r) for r in results)
+                if parsed is not None
+            ]
+            avg_ops = (
+                sum(r.ops_per_second for r in parsed_results) / len(parsed_results)
+                if parsed_results else 0.0
+            )
+            status.update(f"Complete — {len(results)} runs.")
+            self.app.notify(
+                f"Batch complete: {len(results)} runs, "
+                f"{format_large_number(avg_ops)} ops/sec average.",
+                severity="success",
             )
         else:
-            summary_text += "[red]No results were recorded for this batch.[/red]"
+            status.update("Completed with no recorded runs.")
+            self.app.notify("Batch produced no valid results.", severity="error")
 
-        self.query_one("#batch_summary_display", Static).update(summary_text)
-        self.query_one("#batch_summary_display", Static).display = True
+    # ---------------------------------------------------- mid-run guard (plan §3.3)
 
-        # Populate structured DataTable with batch results (replaces raw JSON Markdown)
-        table = self.query_one("#batch_result_table", DataTable)
-        table.clear()
-        table.add_columns("Run", "Ops/Second", "Total Ops", "Duration")
-        if message.results:
-            for i, rd in enumerate(message.results):
-                table.add_row(
-                    str(i + 1),
-                    format_large_number(rd.get("ops_per_second", 0)),
-                    format_large_number(rd.get("total_operations", 0)),
-                    f"{rd.get('duration_seconds', 0):.2f}s",
-                )
-        else:
-            table.add_row("N/A", "N/A", "N/A", "N/A")
-        table.display = True
+    def action_go_back(self) -> None:
+        """Guarded mid-run: the QUIT_MIDRUN modal, honest wording (§3.3)."""
+        if self._run_active:
+            self._confirm_midrun_quit()
+            return
+        self.navigation.go_back()
+
+    def action_quit_app(self) -> None:
+        if self._run_active:
+            self._confirm_midrun_quit()
+            return
+        self.app.exit()
+
+    def _confirm_midrun_quit(self) -> None:
+        self.app.push_screen(
+            ConfirmModal(
+                title="BENCHMARK RUNNING",
+                body="A benchmark is running. Confirming exits the app now — "
+                     "the run will be terminated and partial results will "
+                     "NOT be saved.",
+                confirm_label="Exit Now",
+                action="QUIT_MIDRUN",
+            )
+        )

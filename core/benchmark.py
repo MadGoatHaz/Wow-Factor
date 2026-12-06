@@ -259,13 +259,22 @@ def save_benchmark_results(stats: Dict, duration: float, num_threads: int = 1) -
     return result_data
 
 
-def _cpu_workload(duration: float, warmup_time: float, queue: queue.Queue[int], is_infinite: bool = False) -> int:
+def _cpu_workload(duration: float, warmup_time: float, queue: queue.Queue[int], is_infinite: bool = False,
+                  stop_event: Optional[threading.Event] = None) -> int:
     """
     CPU-intensive workload using heavy floating point math.
     Runs for a warmup period (results discarded) then for the specified duration.
+
+    R-10 (plan §6.5, audit B-05): ``stop_event`` is the COOPERATIVE stop channel.
+    ``exclusive=True`` worker cancellation cannot kill a running Python thread
+    (audit V13 — runtime-verified), so the UI sets this event and the workload
+    checks it between op batches. The math is unchanged: ops are counted exactly
+    as before; the event only ends the loop early.
     """
     warmup_end = time.time() + warmup_time
     while time.time() < warmup_end:
+        if stop_event is not None and stop_event.is_set():
+            return 0
         for _ in range(100):
             _ = math.sin(123.456) * math.sqrt(789.012)
 
@@ -278,6 +287,8 @@ def _cpu_workload(duration: float, warmup_time: float, queue: queue.Queue[int], 
     try:
         while True:
             current_time = time.time()
+            if stop_event is not None and stop_event.is_set():
+                break
             if not is_infinite and (current_time - start_time >= duration):
                 break
 
@@ -327,12 +338,20 @@ def execute_single_benchmark_run(
     duration: float = 15.0,
     is_infinite: bool = False,
     num_threads: int = 1,
-    progress_callback: Optional[Callable[[int, float, float], None]] = None
+    progress_callback: Optional[Callable[[int, float, float], None]] = None,
+    stop_event: Optional[threading.Event] = None,
 ) -> Dict:
     """
     Executes the benchmark using threads.
     Since _cpu_workload does pure C-math (math.sin, etc.) that releases the GIL,
     threads provide true parallelism on multi-core systems.
+
+    R-10 (plan §4.2/§6.5): ``stop_event`` is the cooperative stop channel. When
+    it is set, the workload threads end early and NO result file is saved — an
+    interrupted run must not pollute the corpus (this mirrors the old
+    ``WorkerCancelled`` path, which also skipped the save). The return value
+    carries ``{"interrupted": True, ...}`` instead of a result record.
+    Scoring math (ops counting, ops/duration, save schema) is untouched.
     """
     stats = {'total_ops': 0}
     benchmark_start = time.time()
@@ -355,7 +374,7 @@ def execute_single_benchmark_run(
     for _ in range(num_threads):
         t = threading.Thread(
             target=_cpu_workload,
-            args=(duration, WARMUP_DURATION, work_queue, is_infinite),
+            args=(duration, WARMUP_DURATION, work_queue, is_infinite, stop_event),
             daemon=True
         )
         threads.append(t)
@@ -393,6 +412,17 @@ def execute_single_benchmark_run(
     # Join all threads
     for t in threads:
         t.join(timeout=30)
+
+    # R-10: a cooperatively-stopped run is NOT saved (mirrors the old
+    # WorkerCancelled path, which also skipped the save).
+    if stop_event is not None and stop_event.is_set():
+        logger.info("Benchmark stopped by cooperative stop event; no result saved.")
+        return {
+            "interrupted": True,
+            "message": "Benchmark stopped by user.",
+            "total_operations": 0,
+            "ops_per_second": 0.0,
+        }
 
     stats['total_ops'] = total_ops
 

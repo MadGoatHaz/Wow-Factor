@@ -1,292 +1,149 @@
-#!/usr/bin/env python3
-"""
-Test script to verify CSV export functionality for all data viewing screens.
+"""R-07 — the export pipeline (plan §6.2/§8.4, audit D2/D23).
+
+The pre-revamp suite tested ``ExportMenuScreen`` (unregistered, swallowed
+errors, wrote fixed-name files into the CWD) and dead ``export_to_csv``
+methods. Export now has ONE path — ``core.exporters.export_results`` — and
+these tests drive it through the real ScoresScreen export button.
 """
 
-import os
-import sys
-import tempfile
+from __future__ import annotations
+
 import csv
-from datetime import datetime
+import json
+import os
 
-# Add the project directory to Python path
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import pytest
+import xml.etree.ElementTree as ET
 
-from ui.screens.views import ViewBestScoresScreen, CompareCPUScreen, ViewAllScoresScreen
-from textual.app import App
-from textual.widgets import DataTable
+import core.exporters as exporters
+from conftest import NESTED_CORPUS_AMD, pause_until, pilot_app, wowfactor_app
+from core.exporters import EXPORT_FORMATS, export_results
+from factories import make_result_dict
+from ui.screens.scores import ScoresScreen
+from textual.widgets import Button, Select
 
-def test_view_best_scores_export():
-    """Test export functionality for ViewBestScoresScreen"""
-    print("Testing ViewBestScoresScreen export...")
-    
-    # Create a mock screen instance
-    screen = ViewBestScoresScreen()
-    
-    # Create a temporary directory for testing
-    with tempfile.TemporaryDirectory() as temp_dir:
-        original_cwd = os.getcwd()
-        try:
-            os.chdir(temp_dir)
-            
-            # Mock the table data
-            class MockColumn:
-                def __init__(self, label):
-                    self.label = label
-                    
-            class MockTable:
-                def __init__(self):
-                    self.columns = {
-                        "rank": MockColumn("Rank"),
-                        "cpu_model": MockColumn("CPU Model"),
-                        "platform": MockColumn("Platform"),
-                        "ops_per_second": MockColumn("Ops/Second"),
-                        "timestamp": MockColumn("Timestamp")
-                    }
-                    self.rows = []
-                    
-                def get_cell(self, row, key):
-                    idx = list(self.columns.keys()).index(key)
-                    return row[idx]
-            
-            table = MockTable()
-            table.rows.append(["#1", "Intel i7-9700K", "Linux", "1,234,567", "20250101_120000"])
-            table.rows.append(["#2", "AMD Ryzen 7 5800X", "Windows", "987,654", "20250101_130000"])
-            
-            # Mock the query_one method to return our test table
-            def mock_query_one(selector, widget_type=None):
-                if selector == "#best_scores_table":
-                    return table
-                elif selector == "#loading_display":
-                    class MockStatic:
-                        def update(self, text):
-                            print(f"Loading display updated: {text}")
-                        def display(self, show):
-                            pass
-                    return MockStatic()
-                return None
-            
-            screen.query_one = mock_query_one
-            
-            # Test the export method
-            try:
-                screen.export_to_csv()
-                # Check if CSV file was created
-                files = os.listdir(temp_dir)
-                csv_files = [f for f in files if f.endswith('.csv')]
-                print(f"Created CSV files: {csv_files}")
-                
-                if csv_files:
-                    # Read and verify the content
-                    with open(csv_files[0], 'r') as f:
-                        reader = csv.reader(f)
-                        headers = next(reader)
-                        rows = list(reader)
-                        
-                        print(f"Headers: {headers}")
-                        print(f"Rows: {rows}")
-                        
-                        expected_headers = ["Rank", "CPU Model", "Platform", "Ops/Second", "Timestamp"]
-                        if headers == expected_headers:
-                            print("✓ Headers match expected")
-                        else:
-                            print("✗ Headers don't match")
-                            
-                        if len(rows) >= 1:
-                            print("✓ Data rows created")
-                        else:
-                            print("✗ No data rows found")
-                else:
-                    print("✗ No CSV file was created")
-                    
-            except Exception as e:
-                print(f"Error during export: {e}")
-                
-        finally:
-            os.chdir(original_cwd)
 
-def test_compare_cpu_export():
-    """Test export functionality for CompareCPUScreen"""
-    print("\nTesting CompareCPUScreen export...")
-    
-    # Create a mock screen instance
-    screen = CompareCPUScreen()
-    
-    # Create a temporary directory for testing
-    with tempfile.TemporaryDirectory() as temp_dir:
-        original_cwd = os.getcwd()
-        try:
-            os.chdir(temp_dir)
-            
-            # Mock the table data
-            class MockColumn:
-                def __init__(self, label):
-                    self.label = label
-                    
-            class MockTable:
-                def __init__(self):
-                    self.columns = {
-                        "rank": MockColumn("Rank"),
-                        "platform": MockColumn("Platform"),
-                        "ops_per_second": MockColumn("Ops/Second"),
-                        "timestamp": MockColumn("Timestamp")
-                    }
-                    self.rows = []
-                    
-                def get_cell(self, row, key):
-                    idx = list(self.columns.keys()).index(key)
-                    return row[idx]
-            
-            table = MockTable()
-            table.rows.append(["#1", "Linux", "1,234,567", "20250101_120000"])
-            table.rows.append(["#2", "Windows", "987,654", "20250101_130000"])
-            
-            # Mock the query_one method to return our test table
-            def mock_query_one(selector, widget_type=None):
-                if selector == "#cpu_comparison_table":
-                    return table
-                elif selector == "#loading_display":
-                    class MockStatic:
-                        def update(self, text):
-                            print(f"Loading display updated: {text}")
-                        def display(self, show):
-                            pass
-                    return MockStatic()
-                return None
-            
-            screen.query_one = mock_query_one
-            
-            # Test the export method
-            try:
-                screen.export_to_csv()
-                # Check if CSV file was created
-                files = os.listdir(temp_dir)
-                csv_files = [f for f in files if f.endswith('.csv')]
-                print(f"Created CSV files: {csv_files}")
-                
-                if csv_files:
-                    # Read and verify the content
-                    with open(csv_files[0], 'r') as f:
-                        reader = csv.reader(f)
-                        headers = next(reader)
-                        rows = list(reader)
-                        
-                        print(f"Headers: {headers}")
-                        print(f"Rows: {rows}")
-                        
-                        expected_headers = ["Rank", "Platform", "Ops/Second", "Timestamp"]
-                        if headers == expected_headers:
-                            print("✓ Headers match expected")
-                        else:
-                            print("✗ Headers don't match")
-                            
-                        if len(rows) >= 1:
-                            print("✓ Data rows created")
-                        else:
-                            print("✗ No data rows found")
-                else:
-                    print("✗ No CSV file was created")
-                    
-            except Exception as e:
-                print(f"Error during export: {e}")
-                
-        finally:
-            os.chdir(original_cwd)
+def _sample_results(n: int = 2) -> list[dict]:
+    return [
+        make_result_dict(
+            processor_model=NESTED_CORPUS_AMD,
+            platform="linux",
+            ops_per_second=123_456_789.0 + i,
+            num_threads=8,
+            timestamp=f"2026-01-0{i + 1} 12:00:00",
+            file_path=f"benchmark_results/sample_{i}.json",
+        )
+        for i in range(n)
+    ]
 
-def test_view_all_scores_export():
-    """Test export functionality for ViewAllScoresScreen"""
-    print("\nTesting ViewAllScoresScreen export...")
-    
-    # Create a mock screen instance
-    screen = ViewAllScoresScreen()
-    
-    # Create a temporary directory for testing
-    with tempfile.TemporaryDirectory() as temp_dir:
-        original_cwd = os.getcwd()
-        try:
-            os.chdir(temp_dir)
-            
-            # Mock the table data
-            class MockColumn:
-                def __init__(self, label):
-                    self.label = label
-                    
-            class MockTable:
-                def __init__(self):
-                    self.columns = {
-                        "rank": MockColumn("Rank"),
-                        "cpu_model": MockColumn("CPU Model"),
-                        "platform": MockColumn("Platform"),
-                        "ops_per_second": MockColumn("Ops/Second"),
-                        "timestamp": MockColumn("Timestamp")
-                    }
-                    self.rows = []
-                    
-                def get_cell(self, row, key):
-                    idx = list(self.columns.keys()).index(key)
-                    return row[idx]
-            
-            table = MockTable()
-            table.rows.append(["#1", "Intel i7-9700K", "Linux", "1,234,567", "20250101_120000"])
-            table.rows.append(["#2", "AMD Ryzen 7 5800X", "Windows", "987,654", "20250101_130000"])
-            
-            # Mock the query_one method to return our test table
-            def mock_query_one(selector, widget_type=None):
-                if selector == "#all_scores_table":
-                    return table
-                elif selector == "#loading_display":
-                    class MockStatic:
-                        def update(self, text):
-                            print(f"Loading display updated: {text}")
-                        def display(self, show):
-                            pass
-                    return MockStatic()
-                return None
-            
-            screen.query_one = mock_query_one
-            
-            # Test the export method
-            try:
-                screen.export_to_csv()
-                # Check if CSV file was created
-                files = os.listdir(temp_dir)
-                csv_files = [f for f in files if f.endswith('.csv')]
-                print(f"Created CSV files: {csv_files}")
-                
-                if csv_files:
-                    # Read and verify the content
-                    with open(csv_files[0], 'r') as f:
-                        reader = csv.reader(f)
-                        headers = next(reader)
-                        rows = list(reader)
-                        
-                        print(f"Headers: {headers}")
-                        print(f"Rows: {rows}")
-                        
-                        expected_headers = ["Rank", "CPU Model", "Platform", "Ops/Second", "Timestamp"]
-                        if headers == expected_headers:
-                            print("✓ Headers match expected")
-                        else:
-                            print("✗ Headers don't match")
-                            
-                        if len(rows) >= 1:
-                            print("✓ Data rows created")
-                        else:
-                            print("✗ No data rows found")
-                else:
-                    print("✗ No CSV file was created")
-                    
-            except Exception as e:
-                print(f"Error during export: {e}")
-                
-        finally:
-            os.chdir(original_cwd)
 
-if __name__ == "__main__":
-    print("Running export functionality tests...")
-    
-    test_view_best_scores_export()
-    test_compare_cpu_export()
-    test_view_all_scores_export()
-    
-    print("\nTest completed.")
+class TestExportResultsHelper:
+    """The single core path every screen calls."""
+
+    @pytest.mark.parametrize("fmt", EXPORT_FORMATS)
+    def test_writes_all_four_formats_with_timestamped_names(self, tmp_path, fmt):
+        payload = _sample_results()
+        path = export_results(payload, fmt, "unit_test", dest_dir=str(tmp_path))
+        assert os.path.exists(path)
+        assert os.path.basename(path).startswith("unit_test_")
+        assert path.endswith(f".{fmt}")
+        # Timestamp segment present (YYYYmmdd_HHMMSS = two underscore
+        # segments: 8 digits + 6 digits).
+        stem = os.path.basename(path)[: -len(fmt) - 1]
+        segments = stem.split("_")
+        assert len(segments[-1]) == 6 and segments[-1].isdigit()
+        assert len(segments[-2]) == 8 and segments[-2].isdigit()
+
+    def test_creates_missing_dest_dir(self, tmp_path):
+        target = tmp_path / "nested" / "exports"
+        export_results(_sample_results(1), "csv", "made_dir", dest_dir=str(target))
+        assert target.is_dir()
+
+    def test_bad_format_raises_value_error(self, tmp_path):
+        with pytest.raises(ValueError):
+            export_results([], "xlsx", "nope", dest_dir=str(tmp_path))
+
+    def test_csv_round_trip(self, tmp_path):
+        payload = _sample_results()
+        path = export_results(payload, "csv", "rt", dest_dir=str(tmp_path))
+        with open(path, newline="", encoding="utf-8") as fh:
+            rows = list(csv.reader(fh))
+        # CsvExporter prefixes a '# export_timestamp=...' metadata line;
+        # the rest is header + one row per record.
+        data_rows = [r for r in rows if r and not r[0].startswith("#")]
+        assert len(data_rows) == len(payload) + 1
+
+    def test_json_round_trip(self, tmp_path):
+        payload = _sample_results()
+        path = export_results(payload, "json", "rt", dest_dir=str(tmp_path))
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        # JsonExporter wraps: {"metadata": {...}, "benchmarks": [...]}
+        assert isinstance(data, dict) and "metadata" in data
+        assert isinstance(data["benchmarks"], list)
+        assert len(data["benchmarks"]) == len(payload)
+
+    def test_xml_round_trip(self, tmp_path):
+        payload = _sample_results(1)
+        path = export_results(payload, "xml", "rt", dest_dir=str(tmp_path))
+        tree = ET.parse(path)
+        assert tree.getroot() is not None
+
+    def test_yaml_round_trip(self, tmp_path):
+        payload = _sample_results(1)
+        path = export_results(payload, "yaml", "rt", dest_dir=str(tmp_path))
+        text = open(path, encoding="utf-8").read()
+        # YamlExporter writes a hand-rolled document: metadata comments +
+        # a 'benchmarks:' block with cpu/score/timestamp/platform keys.
+        assert "benchmarks:" in text
+        assert "score: 123456789.0" in text
+        assert "cpu:" in text
+
+
+class TestScoresScreenExportButton:
+    """The button drives the real pipeline; failures surface real text."""
+
+    async def test_export_writes_file_and_restores_button(
+        self, nested_results_corpus, tmp_path, monkeypatch
+    ):
+        export_dir = tmp_path / "exports"
+        monkeypatch.setattr(exporters, "EXPORT_DIR", str(export_dir))
+
+        async with pilot_app(app=wowfactor_app(), screen=ScoresScreen()) as pilot:
+            screen = pilot.app.screen
+            await pause_until(pilot, lambda: screen._loaded)
+            button = screen.query_one("#export_button", Button)
+            assert not button.disabled
+
+            screen.action_export()
+            # The worker writes off the UI thread; wait for the file.
+            await pause_until(
+                pilot, lambda: list(export_dir.glob("best_scores_*.csv"))
+                if export_dir.exists() else []
+            )
+            written = list(export_dir.glob("best_scores_*.csv"))
+            assert len(written) == 1
+            await pilot.pause()
+            assert button.disabled is False
+            assert button.label == "Export"
+
+    async def test_export_of_empty_dataset_warns_without_writing(
+        self, tmp_path, monkeypatch
+    ):
+        import core.benchmark as benchmark
+        import core.results as results
+
+        export_dir = tmp_path / "exports"
+        monkeypatch.setattr(exporters, "EXPORT_DIR", str(export_dir))
+        empty = tmp_path / "empty"
+        empty.mkdir()
+        monkeypatch.setattr(benchmark, "BENCHMARK_DIR", str(empty))
+        monkeypatch.setattr(benchmark, "_cache", type(benchmark._cache)())
+        monkeypatch.setattr(results, "BENCHMARK_DIR", str(empty))
+
+        async with pilot_app(app=wowfactor_app(), screen=ScoresScreen()) as pilot:
+            screen = pilot.app.screen
+            await pause_until(pilot, lambda: screen._loaded)
+            screen.action_export()
+            await pilot.pause()
+            assert not export_dir.exists(), "empty export wrote a file"

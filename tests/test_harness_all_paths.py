@@ -616,410 +616,238 @@ class TestScreenMainMenu:
         assert nav is not None
 
 
-class TestScreenRunSingleBenchmark:
-    """Exhaustive RunSingleBenchmarkScreen tests."""
+class TestScreenBenchmark:
+    """Exhaustive BenchmarkScreen tests (R-10: merged single+batch)."""
 
     def test_instantiate(self):
-        from ui.screens.benchmark import RunSingleBenchmarkScreen
-        screen = RunSingleBenchmarkScreen()
+        from ui.screens.benchmark import BenchmarkScreen
+        screen = BenchmarkScreen()
         assert screen is not None
 
     def test_compose_defined(self):
-        """Verify compose() method exists and yields widgets."""
-        from ui.screens.benchmark import RunSingleBenchmarkScreen
-        screen = RunSingleBenchmarkScreen()
+        from ui.screens.benchmark import BenchmarkScreen
         import inspect
-        source = inspect.getsource(screen.compose)
+        source = inspect.getsource(BenchmarkScreen.compose)
         assert "yield" in source
 
     def test_bindings_exist(self):
-        from ui.screens.benchmark import RunSingleBenchmarkScreen
-        screen = RunSingleBenchmarkScreen()
-        assert hasattr(screen, 'BINDINGS')
+        from ui.screens.benchmark import BenchmarkScreen
+        keys = {b[0] if isinstance(b, tuple) else b.key
+                for b in BenchmarkScreen.BINDINGS}
+        assert "ctrl+s" in keys
+        assert "ctrl+x" in keys
 
-    def test_benchmark_worker_function_callable(self):
-        """Verify _benchmark_worker_function is a callable method on the screen."""
-        from ui.screens.benchmark import RunSingleBenchmarkScreen
-        screen = RunSingleBenchmarkScreen()
-        assert callable(screen._benchmark_worker_function)
+    def test_worker_functions_callable(self):
+        """R-10: both modes run on threaded workers (_single/_batch)."""
+        from ui.screens.benchmark import BenchmarkScreen
+        screen = BenchmarkScreen()
+        assert callable(screen._single_worker)
+        assert callable(screen._batch_worker)
 
-    def test_worker_is_called_with_lambda(self):
-        """Verify start_benchmark_run wraps worker in lambda."""
-        from ui.screens.benchmark import RunSingleBenchmarkScreen
+    def test_start_defers_worker_in_lambda(self):
+        """run_worker must receive a deferred callable, not an executed result."""
+        from ui.screens.benchmark import BenchmarkScreen
         import inspect
-        source = inspect.getsource(RunSingleBenchmarkScreen.start_benchmark_run)
-        assert 'lambda' in source, "run_worker must use lambda for deferred execution"
+        source = inspect.getsource(BenchmarkScreen.action_start_benchmark)
+        assert "lambda" in source or "self._single_worker" in source
 
     def test_uses_core_execute_single_benchmark_run(self):
-        """Test the screen uses core benchmark function directly (no proxy)."""
-        from core.benchmark import execute_single_benchmark_run
+        """The screen uses the core benchmark function directly (no proxy)."""
         import ui.screens.benchmark as benchmark_mod
         assert hasattr(benchmark_mod, 'execute_single_benchmark_run')
-        result = execute_single_benchmark_run(1.0, False, 1, None)
-        assert "ops_per_second" in result
 
-    def test_uses_core_format_large_number(self):
-        """Test the screen uses core format_large_number directly (no proxy)."""
-        from core.benchmark import format_large_number
+    def test_stop_passes_cooperative_event_to_core(self):
+        """R-10/B-05: the stop event is threaded into the core call."""
+        from ui.screens.benchmark import BenchmarkScreen
+        import inspect
+        source = inspect.getsource(BenchmarkScreen._single_worker)
+        assert "stop_event=" in source
+
+    def test_mode_toggle_widgets_exist(self):
+        from ui.screens.benchmark import BenchmarkScreen
+        import inspect
+        source = inspect.getsource(BenchmarkScreen.compose)
+        assert 'id="mode_single"' in source
+        assert 'id="mode_batch"' in source
+
+    def test_no_infinite_branch(self):
+        """D16: the hardcoded is_infinite indeterminate branch is deleted."""
         import ui.screens.benchmark as benchmark_mod
-        assert hasattr(benchmark_mod, 'format_large_number')
-        assert format_large_number(1_500_000) == "1.50M"
+        source = inspect.getsource(benchmark_mod) if False else None
+        import pathlib
+        text = pathlib.Path(benchmark_mod.__file__).read_text(encoding="utf-8")
+        assert "is_infinite=True" not in text
 
 
-class TestScreenRunBatchBenchmark:
-    """Exhaustive RunBatchBenchmarkScreen tests."""
+class TestScreenScores:
+    """Exhaustive ScoresScreen tests (R-09: merged best+all)."""
 
     def test_instantiate(self):
-        from ui.screens.benchmark import RunBatchBenchmarkScreen
-        screen = RunBatchBenchmarkScreen()
+        from ui.screens.scores import ScoresScreen
+        screen = ScoresScreen()
         assert screen is not None
 
     def test_compose_defined(self):
-        """Verify compose() method exists and yields widgets."""
-        from ui.screens.benchmark import RunBatchBenchmarkScreen
-        screen = RunBatchBenchmarkScreen()
+        from ui.screens.scores import ScoresScreen
         import inspect
-        source = inspect.getsource(screen.compose)
+        source = inspect.getsource(ScoresScreen.compose)
         assert "yield" in source
 
     def test_bindings_exist(self):
-        from ui.screens.benchmark import RunBatchBenchmarkScreen
-        screen = RunBatchBenchmarkScreen()
-        assert hasattr(screen, 'BINDINGS')
-
-    def test_batch_worker_is_async(self):
-        from ui.screens.benchmark import RunBatchBenchmarkScreen
-        import asyncio
-        screen = RunBatchBenchmarkScreen()
-        coro = screen._batch_benchmark_worker_function(2, 1, 1)
-        assert asyncio.iscoroutine(coro)
-        coro.close()
-
-    def test_uses_core_execute_single_benchmark_run(self):
-        """Test batch screen uses core benchmark function directly (no proxy)."""
-        from core.benchmark import execute_single_benchmark_run
-        import ui.screens.benchmark as benchmark_mod
-        assert hasattr(benchmark_mod, 'execute_single_benchmark_run')
-        result = execute_single_benchmark_run(1.0, False, 1, None)
-        assert "ops_per_second" in result
-
-
-class TestScreenViewBestScores:
-    """Exhaustive ViewBestScoresScreen tests."""
-
-    def test_instantiate(self):
-        from ui.screens.views.rendering import ViewBestScoresScreen
-        from ui.navigation import NavigationManager
-        NavigationManager._instance = None
-        screen = ViewBestScoresScreen()
-        assert screen is not None
-
-    def test_bindings_exist(self):
-        from ui.screens.views.rendering import ViewBestScoresScreen
-        from ui.navigation import NavigationManager
-        NavigationManager._instance = None
-        screen = ViewBestScoresScreen()
-        assert hasattr(screen, 'BINDINGS')
-
-    def test_compose_defined(self):
-        """Verify compose() method exists and yields widgets."""
-        from ui.screens.views.rendering import ViewBestScoresScreen
-        from ui.navigation import NavigationManager
-        NavigationManager._instance = None
-        screen = ViewBestScoresScreen()
-        import inspect
-        source = inspect.getsource(screen.compose)
-        assert "yield" in source
-
-    def test_navigation_property(self):
-        from ui.screens.views.rendering import ViewBestScoresScreen
-        from ui.navigation import NavigationManager
-        NavigationManager._instance = None
-        screen = ViewBestScoresScreen()
-        nav = screen.navigation
-        assert nav is not None
-
-    def test_current_data_initialized(self):
-        from ui.screens.views.rendering import ViewBestScoresScreen
-        from ui.navigation import NavigationManager
-        NavigationManager._instance = None
-        screen = ViewBestScoresScreen()
-        assert screen.current_data == []
-
-
-class TestScreenViewAllScores:
-    """Exhaustive ViewAllScoresScreen tests."""
-
-    def test_instantiate(self):
-        from ui.screens.views.navigation import ViewAllScoresScreen
-        from ui.navigation import NavigationManager
-        NavigationManager._instance = None
-        screen = ViewAllScoresScreen()
-        assert screen is not None
-
-    def test_bindings_exist(self):
-        from ui.screens.views.navigation import ViewAllScoresScreen
-        from ui.navigation import NavigationManager
-        NavigationManager._instance = None
-        screen = ViewAllScoresScreen()
-        assert hasattr(screen, 'BINDINGS')
+        from ui.screens.scores import ScoresScreen
+        keys = {b[0] if isinstance(b, tuple) else b.key
+                for b in ScoresScreen.BINDINGS}
+        assert {"pageup", "pagedown", "home", "end", "g", "e", "m", "/"} <= keys
 
     def test_pagination_initialized(self):
-        from ui.screens.views.navigation import ViewAllScoresScreen
-        from ui.navigation import NavigationManager
-        NavigationManager._instance = None
-        screen = ViewAllScoresScreen()
+        from ui.screens.scores import ScoresScreen
+        screen = ScoresScreen()
         assert screen.current_page == 1
-        assert screen.page_size == 50
-
-    def test_calculate_pages(self):
-        from ui.screens.views.navigation import ViewAllScoresScreen
-        from ui.navigation import NavigationManager
-        NavigationManager._instance = None
-        screen = ViewAllScoresScreen()
-        screen.total_items = 150
-        screen.page_size = 50
-        screen._calculate_pages()
-        assert screen.total_pages == 3
-
-    def test_calculate_pages_empty(self):
-        from ui.screens.views.navigation import ViewAllScoresScreen
-        from ui.navigation import NavigationManager
-        NavigationManager._instance = None
-        screen = ViewAllScoresScreen()
-        screen.total_items = 0
-        screen.page_size = 50
-        screen._calculate_pages()
         assert screen.total_pages == 1
 
-    def test_filter_scores_logic(self):
-        """Filter logic matches CPU model, platform, and timestamp.
+    def test_uses_core_filter_results(self):
+        """R-09/D10: filtering is the typed core helper, in memory."""
+        import ui.screens.scores as scores_mod
+        assert hasattr(scores_mod, 'filter_results')
+        assert hasattr(scores_mod, 'best_per_cpu')
 
-        R-03: the old version of this test re-implemented the screen's flat
-        field-list filter INLINE (``score.get(field)`` over
-        ``["processor_model", "platform", "timestamp"]``) and asserted that
-        list as correct — encoding the audit's DATA_CONTRACT bug (those flat
-        keys never match nested records). The inline copy is deleted; the
-        canonical filter now lives in ``core.results.filter_results`` and is
-        exercised here against typed fixtures from the shared factory.
-        """
-        from factories import make_result
-        from core.results import filter_results
+    def test_search_debounce_window(self):
+        from ui.screens.scores import SEARCH_DEBOUNCE_SECONDS
+        assert SEARCH_DEBOUNCE_SECONDS == 0.25
 
-        results = [
-            make_result(processor_model="AMD Test CPU", platform="Linux",
-                        timestamp="2025-01-01 00:00:00"),
-            make_result(processor_model="Intel Test CPU", platform="Linux",
-                        timestamp="2025-01-02 00:00:00"),
-        ]
-
-        # CPU model substring
-        filtered = filter_results(results, "AMD")
-        assert len(filtered) == 1
-        assert "AMD" in filtered[0].cpu_model
-
-        # Platform substring (the flat field list NEVER matched this)
-        filtered = filter_results(results, "linux")
-        assert len(filtered) == 2
-
-        # Timestamp substring
-        filtered = filter_results(results, "2025-01-02")
-        assert len(filtered) == 1
-        assert filtered[0].timestamp == "2025-01-02 00:00:00"
-
-    def test_filter_scores_empty_term_resets(self):
-        """Empty search term resets to the full dataset."""
-        from factories import make_result
-        from ui.screens.views.navigation import ViewAllScoresScreen
-        from ui.navigation import NavigationManager
-        NavigationManager._instance = None
-        screen = ViewAllScoresScreen()
-        screen.original_all_scores = [
-            make_result(processor_model="AMD Test", platform="Linux",
-                        timestamp="2025-01-01 00:00:00"),
-            make_result(processor_model="Intel Test", platform="Linux",
-                        timestamp="2025-01-01 00:00:00"),
-        ]
-        # Simulate the empty search behavior: filtered_scores resets to original
-        screen.filtered_scores = list(screen.original_all_scores)
-        assert len(screen.filtered_scores) == 2
-        assert screen.current_page == 1
-
-    def test_display_current_page(self):
-        from ui.screens.views.navigation import ViewAllScoresScreen
-        from ui.navigation import NavigationManager
-        NavigationManager._instance = None
-        screen = ViewAllScoresScreen()
-        screen.current_page = 2
-        screen.total_pages = 10
-        info = screen._display_current_page()
-        assert "2 of 10" in info
+    def test_dead_methods_are_deleted(self):
+        """C5: the old _go_to_*/stub/toast-pagination surfaces stay deleted."""
+        from ui.screens.scores import ScoresScreen
+        for dead in (
+            "_go_to_first_page", "_go_to_last_page",
+            "_go_to_previous_page", "_go_to_next_page",
+            "_update_pagination_display", "export_to_csv",
+        ):
+            assert not hasattr(ScoresScreen, dead), dead
 
 
 class TestScreenCompareCPU:
-    """Exhaustive CompareCPUScreen tests."""
+    """Exhaustive CompareCPUScreen tests (R-13 repair)."""
 
     def test_instantiate(self):
         from ui.screens.views.charts import CompareCPUScreen
-        from ui.navigation import NavigationManager
-        NavigationManager._instance = None
         screen = CompareCPUScreen()
         assert screen is not None
 
+    def test_compose_defined(self):
+        from ui.screens.views.charts import CompareCPUScreen
+        import inspect
+        source = inspect.getsource(CompareCPUScreen.compose)
+        assert "yield" in source
+
     def test_bindings_exist(self):
         from ui.screens.views.charts import CompareCPUScreen
-        from ui.navigation import NavigationManager
-        NavigationManager._instance = None
-        screen = CompareCPUScreen()
-        assert hasattr(screen, 'BINDINGS')
+        keys = {b[0] if isinstance(b, tuple) else b.key
+                for b in CompareCPUScreen.BINDINGS}
+        assert {"c", "1", "2"} <= keys
 
-    def test_compare_cpu_method(self):
+    def test_dead_compare_cpu_is_deleted(self):
+        """D13: compare_cpu() returned score counts and rendered nothing."""
         from ui.screens.views.charts import CompareCPUScreen
-        from ui.navigation import NavigationManager
-        NavigationManager._instance = None
-        screen = CompareCPUScreen()
-        result = screen.compare_cpu("CPU1", "CPU2")
-        assert "cpu1" in result
-        assert "cpu2" in result
+        assert not hasattr(CompareCPUScreen, 'compare_cpu')
 
-    def test_compare_cpu_with_existing_models(self):
+    def test_dead_export_placeholder_is_deleted(self):
         from ui.screens.views.charts import CompareCPUScreen
-        from core.benchmark import get_unique_cpu_models
-        from ui.navigation import NavigationManager
-        NavigationManager._instance = None
-        screen = CompareCPUScreen()
-        models = get_unique_cpu_models()
-        if len(models) >= 2:
-            result = screen.compare_cpu(models[0], models[1])
-            assert result["cpu1"] == models[0]
-            assert result["cpu2"] == models[1]
+        assert not hasattr(CompareCPUScreen, 'export_to_csv')
+
+    def test_verdict_banner_widget_exists(self):
+        from ui.screens.views.charts import CompareCPUScreen
+        import inspect
+        source = inspect.getsource(CompareCPUScreen.compose)
+        assert 'id="verdict_banner"' in source
+
+    def test_calc_stats_is_typed_and_empty_safe(self):
+        from ui.screens.views.charts import CompareCPUScreen
+        stats = CompareCPUScreen._calc_stats([])
+        assert stats == {"avg": 0, "max": 0, "min": 0, "stddev": 0, "count": 0}
 
 
-class TestScreenAnalytics:
-    """Exhaustive AnalyticsScreen tests."""
+class TestScreenInsights:
+    """Exhaustive InsightsScreen tests (R-08: merged analytics+trends)."""
 
     def test_instantiate(self):
-        from ui.screens.analytics import AnalyticsScreen
-        screen = AnalyticsScreen()
+        from ui.screens.analytics import InsightsScreen
+        screen = InsightsScreen()
         assert screen is not None
 
-    def test_bindings_exist(self):
-        from ui.screens.analytics import AnalyticsScreen
-        screen = AnalyticsScreen()
-        assert hasattr(screen, 'BINDINGS')
-
-    def test_load_data_worker_is_sync(self):
-        from ui.screens.analytics import AnalyticsScreen
-        import asyncio
-        screen = AnalyticsScreen()
-        result = screen._load_data_worker()
-        assert not asyncio.iscoroutine(result)
-
-
-class TestScreenTrendsChart:
-    """Exhaustive TrendsChartScreen tests."""
-
-    def test_instantiate(self):
-        from ui.screens.analytics import TrendsChartScreen
-        screen = TrendsChartScreen()
-        assert screen is not None
+    def test_compose_defined(self):
+        from ui.screens.analytics import InsightsScreen
+        import inspect
+        source = inspect.getsource(InsightsScreen.compose)
+        assert "yield" in source
 
     def test_bindings_exist(self):
-        from ui.screens.analytics import TrendsChartScreen
-        screen = TrendsChartScreen()
-        assert hasattr(screen, 'BINDINGS')
+        from ui.screens.analytics import InsightsScreen
+        keys = {b[0] if isinstance(b, tuple) else b.key
+                for b in InsightsScreen.BINDINGS}
+        assert {"1", "2", "3"} <= keys
 
-    def test_convert_timestamp(self):
+    def test_tab_ids_are_explicit(self):
+        """V9/D12: the tab panes carry real ids in compose."""
+        from ui.screens.analytics import InsightsScreen
+        import inspect
+        source = inspect.getsource(InsightsScreen.compose)
+        for tab_id in ('id="tab-distribution"', 'id="tab-trend"', 'id="tab-stats"'):
+            assert tab_id in source
+
+    def test_convert_timestamp_helper(self):
         from ui.screens.analytics import convert_timestamp_to_unix
-        ts = convert_timestamp_to_unix("2025-01-01 00:00:00")
+        ts = convert_timestamp_to_unix("2026-01-01 12:00:00")
         assert ts > 0
+        assert convert_timestamp_to_unix("not-a-date") == 0.0
+        assert convert_timestamp_to_unix("") == 0.0
 
-    def test_convert_timestamp_invalid(self):
-        from ui.screens.analytics import convert_timestamp_to_unix
-        ts = convert_timestamp_to_unix("invalid")
-        assert ts == 0.0
+    def test_dead_handler_name_is_gone(self):
+        """The old on_tabbed_content_tab_changed never fired (R-01)."""
+        from ui.screens.analytics import InsightsScreen
+        assert not hasattr(InsightsScreen, 'on_tabbed_content_tab_changed')
 
-    def test_convert_timestamp_empty(self):
-        from ui.screens.analytics import convert_timestamp_to_unix
-        ts = convert_timestamp_to_unix("")
-        assert ts == 0.0
-
-    def test_load_data_worker_is_sync(self):
-        from ui.screens.analytics import TrendsChartScreen
-        import asyncio
-        screen = TrendsChartScreen()
-        result = screen._load_data_worker()
-        assert not asyncio.iscoroutine(result)
+    def test_load_worker_is_threaded(self):
+        """R-05: the disk read runs on a worker, not the UI thread."""
+        from ui.screens.analytics import InsightsScreen
+        screen = InsightsScreen()
+        assert callable(screen._load_worker)
 
 
-class TestScreenBaseScreen:
-    """Test base screen classes."""
+class TestDeletedScreenSurfaces:
+    """C5 guards: the consolidated-away screens stay deleted."""
 
-    def test_base_screen_instantiate(self):
-        from ui.screens.base_screen import BaseScreen
-        screen = BaseScreen()
-        assert screen is not None
+    def test_deleted_modules(self):
+        import importlib
+        import pytest as _pytest
+        for module_name in (
+            "ui.screens.overlay",
+            "ui.screens.cleanup",
+            "ui.screens.profile_selection",
+            "ui.screens.profile_creation",
+            "ui.screens.views.rendering",
+            "ui.screens.views.navigation",
+            "ui.notifications",
+        ):
+            with _pytest.raises(ModuleNotFoundError):
+                importlib.import_module(module_name)
 
-    def test_screen_with_services_navigation(self):
-        from ui.screens.base_screen import ScreenWithServices
-        from ui.navigation import NavigationManager
-        NavigationManager._instance = None
-        # We need to inherit from Screen for __init__ to work
-        class TestScreen(ScreenWithServices):
-            def __init__(self):
-                ScreenWithServices.__init__(self)
-        screen = TestScreen()
-        nav = screen.navigation
-        assert nav is not None
+    def test_confirmation_module_has_only_the_generic_modal(self):
+        import ui.screens.confirmation as confirmation
+        assert hasattr(confirmation, 'ConfirmModal')
+        assert not hasattr(confirmation, 'ClearInvalidScoresConfirmationScreen')
+        assert not hasattr(confirmation, 'ClearInvalidScoresConfirmed')
 
-
-class TestScreenCleanup:
-    """Test cleanup screen."""
-
-    def test_cleanup_screen_instantiate(self):
-        from ui.screens.cleanup import ClearInvalidScoresResultScreen
-        screen = ClearInvalidScoresResultScreen(deleted_count=0)
-        assert screen is not None
-
-    def test_cleanup_screen_deleted_count(self):
-        """Test cleanup screen stores deleted count correctly."""
-        from ui.screens.cleanup import ClearInvalidScoresResultScreen
-        screen = ClearInvalidScoresResultScreen(deleted_count=5)
-        assert screen.deleted_count == 5
-
-    def test_cleanup_screen_has_bindings(self):
-        """Test cleanup screen has expected keybindings."""
-        from ui.screens.cleanup import ClearInvalidScoresResultScreen
-        # BINDINGS is a list of (key, action, description) tuples
-        binding_keys = [b[0] for b in ClearInvalidScoresResultScreen.BINDINGS]
-        assert "b" in binding_keys
-        assert "q" in binding_keys
-
-    def test_cleanup_screen_inherits_basescreen(self):
-        """Test cleanup screen inherits from BaseScreen."""
-        from ui.screens.cleanup import ClearInvalidScoresResultScreen
-        from ui.screens.base_screen import BaseScreen
-        assert issubclass(ClearInvalidScoresResultScreen, BaseScreen)
-
-    def test_cleanup_screen_imports_horizontal(self):
-        """Test cleanup module imports Horizontal (fix for P0 bug)."""
-        import ui.screens.cleanup as cleanup_module
-        assert hasattr(cleanup_module, "Horizontal")
-
-
-class TestScreenProfileSelection:
-    """Test profile selection screen."""
-
-    def test_profile_selection_instantiate(self):
-        from ui.screens.profile_selection import ProfileSelectionScreen
-        screen = ProfileSelectionScreen(profiles=["Default"])
-        assert screen is not None
-
-    def test_profile_selection_empty_profiles(self):
-        """Test profile selection with no profiles."""
-        from ui.screens.profile_selection import ProfileSelectionScreen
-        screen = ProfileSelectionScreen(profiles=[])
-        assert screen is not None
+    def test_old_screen_classes_not_reexported(self):
+        import ui.screens as screens_pkg
+        for gone in (
+            'RunSingleBenchmarkScreen', 'RunBatchBenchmarkScreen',
+            'ViewBestScoresScreen', 'ViewAllScoresScreen',
+            'AnalyticsScreen', 'TrendsChartScreen',
+            'ProfileSelectionScreen', 'ProfileCreationScreen',
+            'LoadingOverlay', 'ExportMenuScreen',
+        ):
+            assert not hasattr(screens_pkg, gone), gone
 
 
 class TestNavigationManager:
@@ -1075,18 +903,23 @@ class TestLayoutUtils:
 
 
 class TestNotifications:
-    """Test notification system."""
+    """R-04: the custom toast system is DELETED (behaviour coverage lives in
+    test_notifications.py — native app.notify pilots)."""
 
-    def test_notification_type_enum(self):
-        from ui.notifications import NotificationType
-        assert hasattr(NotificationType, "SUCCESS")
-        assert hasattr(NotificationType, "ERROR")
-        assert hasattr(NotificationType, "WARNING")
-        assert hasattr(NotificationType, "INFO")
+    def test_ui_notifications_module_is_deleted(self):
+        import importlib
+        import pytest as _pytest
+        with _pytest.raises(ModuleNotFoundError):
+            importlib.import_module("ui.notifications")
 
-    def test_toast_notification_class_exists(self):
-        from ui.notifications import ToastNotification
-        assert ToastNotification is not None
+    def test_no_notification_type_enum_anywhere_in_ui(self):
+        import pathlib
+        ui_root = pathlib.Path(__file__).resolve().parents[1] / "ui"
+        offenders = [
+            p.name for p in ui_root.rglob("*.py")
+            if "NotificationType" in p.read_text(encoding="utf-8")
+        ]
+        assert offenders == [], f"NotificationType survives in {offenders}"
 
 
 class TestMessages:

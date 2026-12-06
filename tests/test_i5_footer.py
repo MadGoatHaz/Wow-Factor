@@ -1,167 +1,132 @@
-"""Tests for CHUNK-I5: Add Footer Widget to All Screens.
+"""R-04..R-13 — Footer presence on the consolidated screens (chunk I5 intent).
 
-Verifies that Footer widgets are properly composed in all BaseScreen subclasses,
-Footer CSS styling exists, and Footer does NOT appear in modal overlays.
+The pre-revamp file source-grepped the old 11-screen list. Plan §8.3 prefers
+BEHAVIOUR over source inspection, so these pilots MOUNT each screen and
+observe the Footer in the live widget tree — and confirm the two modals do
+NOT carry one (a modal footer would advertise screen-level bindings that
+the modal intercepts).
 """
 
-import inspect
-import ast
+from __future__ import annotations
+
 from pathlib import Path
 
 import pytest
+from textual.widgets import Footer
 
-# ---------------------------------------------------------------------------
-# Test BaseScreen compose yields Footer
-# ---------------------------------------------------------------------------
+from conftest import pilot_app
+from ui.screens.analytics import InsightsScreen
+from ui.screens.benchmark import BenchmarkScreen
+from ui.screens.confirmation import ConfirmModal
+from ui.screens.goto import GotoPageModal
+from ui.screens.help import HelpScreen
+from ui.screens.main_menu import MainMenuScreen
+from ui.screens.profiles import ProfilesScreen
+from ui.screens.scores import ScoresScreen
+from ui.screens.settings import SettingsScreen
+from ui.screens.views.charts import CompareCPUScreen
 
-class TestBaseScreenCompose:
-    """Verify BaseScreen.compose() yields Footer."""
+SCREEN_CLASSES = [
+    MainMenuScreen,
+    BenchmarkScreen,
+    ScoresScreen,
+    CompareCPUScreen,
+    InsightsScreen,
+    ProfilesScreen,
+    SettingsScreen,
+    HelpScreen,
+]
+
+MODAL_CLASSES = [ConfirmModal, GotoPageModal]
+
+
+class TestFooterPresence:
+    @pytest.mark.parametrize("cls", SCREEN_CLASSES, ids=lambda c: c.__name__)
+    async def test_screen_mounts_with_a_footer(self, cls):
+        async with pilot_app(screen=cls()) as pilot:
+            footers = pilot.app.screen.query(Footer)
+            assert len(footers) == 1, (
+                f"{cls.__name__} composed {len(footers)} Footers (want 1)"
+            )
+
+    @pytest.mark.parametrize("cls,kwargs", [
+        (ConfirmModal, {"title": "T", "body": "B"}),
+        (GotoPageModal, {"total_pages": 3}),
+    ], ids=["ConfirmModal", "GotoPageModal"])
+    async def test_modal_has_no_footer(self, cls, kwargs):
+        """Modals intercept keys themselves — a footer would lie about them.
+
+        wowfactor_app: the modals' class CSS references the WowFactor token
+        pool ($border-strong etc.), which only resolves under the themed app.
+        """
+        from conftest import wowfactor_app
+
+        async with pilot_app(app=wowfactor_app(), screen=cls(**kwargs)) as pilot:
+            assert len(pilot.app.screen.query(Footer)) == 0
+
+
+class TestFooterDisplaysBindings:
+    """The Footer renders the screen's BINDINGS — the discoverability loop.
+
+    ScoresScreen's declared vocabulary must include the data-screen keys;
+    the Footer widget itself reads the same BINDINGS (presence proven above).
+    """
+
+    async def test_scores_screen_declares_the_data_key_vocabulary(self):
+        from ui.screens.base_screen import BaseScreen
+
+        def binding_keys(bindings):
+            # BINDINGS entries are Binding objects OR (key, action, desc)
+            # tuples depending on the screen.
+            keys = set()
+            for b in bindings:
+                keys.add(b.key if not isinstance(b, tuple) else b[0])
+            return keys
+
+        keys = binding_keys(ScoresScreen.BINDINGS) | binding_keys(
+            BaseScreen.BINDINGS
+        )
+        assert {
+            "pageup", "pagedown", "home", "end",  # pagination
+            "g", "e", "m", "/",                   # goto / export / mode / search
+            "b", "q", "?",                        # harmonized back/quit/help
+        } <= keys
+
+
+class TestFooterCSS:
+    def test_footer_css_rule_exists(self):
+        styles_path = Path(__file__).parent.parent / "ui" / "styles.tcss"
+        content = styles_path.read_text()
+        assert "Footer {" in content, "styles.tcss should have Footer rule"
+
+    def test_footer_css_uses_theme_token(self):
+        styles_path = Path(__file__).parent.parent / "ui" / "styles.tcss"
+        content = styles_path.read_text()
+        footer_section = content.split("Footer {")[1] if "Footer {" in content else ""
+        assert "$" in footer_section, "Footer CSS should use theme tokens"
+
+
+class TestBaseScreenInheritance:
+    @pytest.mark.parametrize("cls", SCREEN_CLASSES, ids=lambda c: c.__name__)
+    def test_screen_inherits_basescreen(self, cls):
+        from ui.screens.base_screen import BaseScreen
+
+        assert issubclass(cls, BaseScreen), (
+            f"{cls.__name__} should inherit from BaseScreen"
+        )
 
     def test_basescreen_compose_yields_footer(self):
-        """BaseScreen.compose() should yield Footer."""
         from ui.screens.base_screen import BaseScreen
-        from textual.widgets import Footer
 
         screen = BaseScreen()
         composed = list(screen.compose())
         footer_widgets = [w for w in composed if isinstance(w, Footer)]
         assert len(footer_widgets) == 1, "BaseScreen should yield exactly one Footer"
 
-    def test_basescreen_imports_footer(self):
-        """base_screen.py should import Footer."""
-        from ui.screens.base_screen import Footer  # noqa: F401
-        assert Footer is not None
-
     def test_basescreen_compose_returns_composeresult(self):
-        """BaseScreen.compose() should be annotated with ComposeResult."""
+        import inspect
+
         from ui.screens.base_screen import BaseScreen
+
         sig = inspect.signature(BaseScreen.compose)
         assert sig.return_annotation is not inspect.Parameter.empty
-
-
-# ---------------------------------------------------------------------------
-# Test Footer present in every BaseScreen subclass
-# ---------------------------------------------------------------------------
-
-SCREEN_CLASSES_WITH_FOOTER = [
-    # (module_path, class_name)
-    ("ui.screens.main_menu", "MainMenuScreen"),
-    ("ui.screens.cleanup", "ClearInvalidScoresResultScreen"),
-    ("ui.screens.profile_selection", "ProfileSelectionScreen"),
-    ("ui.screens.benchmark", "RunSingleBenchmarkScreen"),
-    ("ui.screens.benchmark", "RunBatchBenchmarkScreen"),
-    ("ui.screens.views.charts", "CompareCPUScreen"),
-    ("ui.screens.views.rendering", "ViewBestScoresScreen"),
-    ("ui.screens.views.navigation", "ViewAllScoresScreen"),
-    ("ui.screens.analytics", "TrendsChartScreen"),
-    ("ui.screens.analytics", "AnalyticsScreen"),
-    ("ui.screens.confirmation", "ClearInvalidScoresConfirmationScreen"),
-]
-
-SCREENS_WITHOUT_FOOTER = [
-    # Modal overlays should NOT have Footer
-    ("ui.screens.overlay", "LoadingOverlay"),
-    ("ui.screens.views.rendering", "ExportMenuScreen"),
-]
-
-
-class TestScreenFooterPresence:
-    """Every BaseScreen subclass should yield Footer in compose()."""
-
-    @pytest.mark.parametrize("module_path,class_name", SCREEN_CLASSES_WITH_FOOTER)
-    def test_screen_compose_yields_footer(self, module_path, class_name):
-        """Each BaseScreen subclass should yield Footer in its compose method."""
-        module = __import__(module_path, fromlist=[class_name])
-        screen_cls = getattr(module, class_name)
-        from textual.widgets import Footer
-
-        compose_source = inspect.getsource(screen_cls.compose)
-        assert "Footer" in compose_source, (
-            f"{class_name}.compose() should yield Footer"
-        )
-
-    @pytest.mark.parametrize("module_path,class_name", SCREEN_CLASSES_WITH_FOOTER)
-    def test_screen_imports_footer(self, module_path, class_name):
-        """Each screen file should import Footer."""
-        module = __import__(module_path, fromlist=[class_name])
-        # Check module-level namespace for Footer
-        source_file = Path(module.__file__)
-        content = source_file.read_text()
-        assert "Footer" in content, (
-            f"{module_path} should import Footer"
-        )
-
-    @pytest.mark.parametrize("module_path,class_name", SCREENS_WITHOUT_FOOTER)
-    def test_modal_screen_no_footer(self, module_path, class_name):
-        """Modal overlays should NOT yield Footer."""
-        module = __import__(module_path, fromlist=[class_name])
-        screen_cls = getattr(module, class_name)
-
-        compose_source = inspect.getsource(screen_cls.compose)
-        assert "Footer" not in compose_source, (
-            f"{class_name} is a modal overlay and should NOT yield Footer"
-        )
-
-
-# ---------------------------------------------------------------------------
-# Test Footer CSS styling
-# ---------------------------------------------------------------------------
-
-class TestFooterCSS:
-    """Verify Footer CSS rules exist in styles.tcss."""
-
-    def test_footer_css_rule_exists(self):
-        """styles.tcss should contain Footer styling rules."""
-        styles_path = Path(__file__).parent.parent / "ui" / "styles.tcss"
-        content = styles_path.read_text()
-        assert "Footer {" in content, "styles.tcss should have Footer rule"
-
-    def test_footer_css_uses_theme_token(self):
-        """Footer styling should reference theme tokens ($variable)."""
-        styles_path = Path(__file__).parent.parent / "ui" / "styles.tcss"
-        content = styles_path.read_text()
-        # Find the Footer section
-        footer_section = content.split("Footer {")[1] if "Footer {" in content else ""
-        assert "$" in footer_section, "Footer CSS should use theme tokens"
-
-
-# ---------------------------------------------------------------------------
-# Test BINDINGS exist on all screens (Footer reads from BINDINGS)
-# ---------------------------------------------------------------------------
-
-ALL_SCREEN_CLASSES = SCREEN_CLASSES_WITH_FOOTER + SCREENS_WITHOUT_FOOTER
-
-
-class TestScreenBindings:
-    """All screens should define BINDINGS so Footer can display keybindings."""
-
-    @pytest.mark.parametrize("module_path,class_name", ALL_SCREEN_CLASSES)
-    def test_screen_has_bindings(self, module_path, class_name):
-        """Each screen class should define BINDINGS attribute."""
-        module = __import__(module_path, fromlist=[class_name])
-        screen_cls = getattr(module, class_name)
-        assert hasattr(screen_cls, "BINDINGS"), (
-            f"{class_name} should define BINDINGS for Footer display"
-        )
-        assert len(screen_cls.BINDINGS) > 0, (
-            f"{class_name}.BINDINGS should not be empty"
-        )
-
-
-# ---------------------------------------------------------------------------
-# Test BaseScreen inheritance
-# ---------------------------------------------------------------------------
-
-class TestBaseScreenInheritance:
-    """Verify all target screens inherit from BaseScreen."""
-
-    @pytest.mark.parametrize("module_path,class_name", SCREEN_CLASSES_WITH_FOOTER)
-    def test_screen_inherits_basescreen(self, module_path, class_name):
-        """Each screen should inherit from BaseScreen."""
-        from ui.screens.base_screen import BaseScreen
-
-        module = __import__(module_path, fromlist=[class_name])
-        screen_cls = getattr(module, class_name)
-        assert issubclass(screen_cls, BaseScreen), (
-            f"{class_name} should inherit from BaseScreen"
-        )

@@ -1,92 +1,84 @@
-#!/usr/bin/env python3
+"""R-04..R-13 — UI/UX consistency on the consolidated screens (plan §4.8).
+
+The pre-revamp file tested a MOCK ``HelpOverlay`` and asserted titles on
+deleted screens via ``hasattr(screen, 'query_one')`` trivia. Replaced with:
+  * the real ``colorize_text_gradient`` helper (ui.shared, unchanged);
+  * ``HelpScreen`` rendering its keymap LIVE from the SCREENS registry —
+    the docs cannot drift from the bindings;
+  * every screen's header title, observed through a pilot.
 """
-UI/UX consistency tests from the comprehensive test suite.
-Tests color gradients, help overlay rendering, and screen titles.
-"""
 
-import os
-import sys
-import unittest
+from __future__ import annotations
 
-# Add the project root directory to Python path
-project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, project_root)
+import pytest
 
+from conftest import pilot_app, wowfactor_app
 from ui.shared import colorize_text_gradient
+from ui.screens.analytics import InsightsScreen
+from ui.screens.benchmark import BenchmarkScreen
+from ui.screens.help import HelpScreen
 from ui.screens.main_menu import MainMenuScreen
-from ui.screens.benchmark import RunSingleBenchmarkScreen
-from ui.screens.views import ViewBestScoresScreen, CompareCPUScreen, ViewAllScoresScreen
+from ui.screens.profiles import ProfilesScreen
+from ui.screens.scores import ScoresScreen
+from ui.screens.settings import SettingsScreen
+from ui.screens.views.charts import CompareCPUScreen
 
 
-# Mock classes
-class HelpOverlay:
-    def __init__(self, shortcuts, title):
-        self.shortcuts = shortcuts
-        self.title = title
-    def _render_help_content(self):
-        return f"KEYBOARD SHORTCUTS {self.title} {' '.join(self.shortcuts.keys())} {' '.join(self.shortcuts.values())}"
-
-
-class BenchmarkTrendsScreen:
-    BINDINGS = [
-        ("1", "line_chart", "Line Chart"),
-        ("2", "bar_chart", "Bar Chart"),
-        ("e", "export", "Export"),
-        ("b", "back", "Back"),
-        ("q", "quit", "Quit"),
-    ]
-    def query_one(self, selector):
-        return True
-
-
-class TestUIUXConsistencyComprehensive(unittest.TestCase):
-    """Test UI/UX consistency and styling from comprehensive suite"""
-
+class TestGradientHelper:
     def test_color_gradient_function(self):
-        """Test color gradient text generation"""
+        """The shared gradient helper still emits per-character markup."""
         text = "TEST TEXT"
         colors = ["#FF0000", "#00FF00", "#0000FF"]
-
         colored = colorize_text_gradient(text, colors)
-        self.assertIn("[", colored)
-        self.assertIn("]", colored)
-        # Check that characters from original text are present
+        assert "[" in colored and "]" in colored
         for char in text.replace(" ", ""):
-            self.assertIn(char, colored)
-
-    def test_help_overlay_rendering(self):
-        """Test help overlay content rendering"""
-        shortcuts = {
-            "1": "Navigation: Option 1",
-            "2": "Navigation: Option 2",
-            "q": "General: Quit"
-        }
-
-        overlay = HelpOverlay(shortcuts, "Test Screen")
-        content = overlay._render_help_content()
-
-        self.assertIn("KEYBOARD SHORTCUTS", content)
-        self.assertIn("Test Screen", content)
-        self.assertIn("1", content)
-        self.assertIn("Option 1", content)
-        self.assertIn("q", content)
-        self.assertIn("Quit", content)
-
-    def test_screen_titles(self):
-        """Test that all screens have proper titles"""
-        screens = [
-            (MainMenuScreen(), "BENCHMARK INTERFACE"),
-            (RunSingleBenchmarkScreen(), "BENCHMARK"),
-            (ViewBestScoresScreen(), "BEST SCORES"),
-            (CompareCPUScreen(), "CPU COMPARISON"),
-            (ViewAllScoresScreen(), "ALL SCORES"),
-            (BenchmarkTrendsScreen(), "TRENDS"),
-        ]
-
-        for screen, expected_title in screens:
-            # Test that header update method exists
-            self.assertTrue(hasattr(screen, 'query_one'))
+            assert char in colored
 
 
-if __name__ == "__main__":
-    unittest.main()
+class TestHelpScreenLiveKeymap:
+    """The help content is GENERATED from the registry — cannot drift."""
+
+    async def test_help_lists_every_registry_screen_and_key(self):
+        from ui.app import WowFactorTUI
+
+        async with pilot_app(app=wowfactor_app(), screen=HelpScreen()) as pilot:
+            from textual.widgets import Static
+
+            content = str(pilot.app.screen.query_one("#bindings_content", Static).content)
+            for key in WowFactorTUI.SCREENS:
+                assert key.replace("_", " ").upper() in content
+            # Real bindings from real screens appear in the generated text.
+            assert "ctrl+s" in content      # BenchmarkScreen
+            assert "pageup" in content      # ScoresScreen
+            assert "ctrl+q" in content      # MainMenuScreen
+
+    async def test_help_states_palette_and_a11y_honesty(self):
+        from textual.widgets import Static
+
+        async with pilot_app(app=wowfactor_app(), screen=HelpScreen()) as pilot:
+            notes = str(pilot.app.screen.query_one("#help_notes", Static).content)
+            assert "ctrl+p" in notes, "command palette note missing"
+            assert "no screen-reader API" in notes, (
+                "the honest accessibility limitation must be stated verbatim"
+            )
+
+
+@pytest.mark.parametrize(
+    "screen_cls,expected_title",
+    [
+        (MainMenuScreen, "BENCHMARK INTERFACE"),
+        (BenchmarkScreen, "BENCHMARK"),
+        (ScoresScreen, "SCORES"),
+        (CompareCPUScreen, "CPU COMPARISON"),
+        (InsightsScreen, "INSIGHTS"),
+        (ProfilesScreen, "PROFILES"),
+        (SettingsScreen, "SETTINGS"),
+        (HelpScreen, "HELP"),
+    ],
+    ids=lambda v: v if isinstance(v, str) else v.__name__,
+)
+class TestScreenTitles:
+    async def test_header_shows_the_screen_title(self, screen_cls, expected_title):
+        async with pilot_app(app=wowfactor_app(), screen=screen_cls()) as pilot:
+            header = pilot.app.screen.query_one("#app-header")
+            assert header._title == expected_title

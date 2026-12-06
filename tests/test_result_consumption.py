@@ -1,8 +1,8 @@
-"""R-03 behaviour tests — score screens consume the nested contract (plan §5.2).
+"""R-03/R-09 — score screens consume the nested contract (plan §5.2).
 
 Proves, through real pilots against a real on-disk nested corpus:
 
-1. ViewBestScoresScreen OPENS and RENDERS rows (V3/V4: the old
+1. ScoresScreen OPENS and RENDERS rows in both modes (V3/V4: the old
    ``add_row(..., style=...)`` raised TypeError and the screen was removed
    during row rendering — Best Scores never opened with real data);
 2. rows show REAL cpu/platform values (V12: flat reads showed
@@ -10,7 +10,12 @@ Proves, through real pilots against a real on-disk nested corpus:
 3. rank cells carry the medal glyph + ordinal text (plan §2.6);
 4. search by CPU model, platform, AND timestamp matches (the audit's
    DATA_CONTRACT defect: flat field lists never matched CPU/platform);
-5. ViewAllScoresScreen behaves the same (rows + search + page reset).
+5. re-render after filtering / page changes never raises DuplicateKey (V8).
+
+The pre-revamp file drove ``ViewBestScoresScreen`` / ``ViewAllScoresScreen``
+through a ``screen_nav_stack`` fixture (LoadingOverlay push/pop) — both
+screens and the overlay are gone; the consolidated ScoresScreen is the
+subject now.
 """
 
 from __future__ import annotations
@@ -18,14 +23,11 @@ from __future__ import annotations
 import re
 
 import pytest
-from textual.widgets import DataTable, Input
+from textual.widgets import DataTable, Input, RadioButton
 
-from conftest import (
-    NESTED_CORPUS_AMD,
-    NESTED_CORPUS_APPLE,
-    NESTED_CORPUS_INTEL,
-    pilot_app,
-)
+from conftest import NESTED_CORPUS_AMD, NESTED_CORPUS_APPLE, NESTED_CORPUS_INTEL
+from conftest import pause_until, pilot_app, wowfactor_app
+from ui.screens.scores import PAGE_SIZE, ScoresScreen
 
 AMD = NESTED_CORPUS_AMD
 INTEL = NESTED_CORPUS_INTEL
@@ -40,6 +42,14 @@ def table_rows(table: DataTable) -> list[dict[str, str]]:
     ]
 
 
+async def _loaded_scores(pilot, screen, *, mode: str = "best"):
+    """Wait for the threaded load, then switch mode if needed."""
+    await pause_until(pilot, lambda: screen._loaded)
+    if mode == "all":
+        screen.query_one("#mode_all", RadioButton).value = True
+        await pilot.pause()
+
+
 async def search_screen(pilot, screen, term: str) -> None:
     """Drive the search Input through the keyboard (real event path)."""
     search = screen.query_one("#search_input", Input)
@@ -52,20 +62,18 @@ async def search_screen(pilot, screen, term: str) -> None:
 class TestBestScoresRendersNestedValues:
     """V3/V4/V12 regression: the screen opens and shows real values."""
 
-    async def test_screen_stays_mounted_and_renders_rows(self, nested_results_corpus, screen_nav_stack):
-        from ui.screens.views.rendering import ViewBestScoresScreen
-
-        async with pilot_app(screen=ViewBestScoresScreen()) as pilot:
+    async def test_screen_stays_mounted_and_renders_rows(self, nested_results_corpus):
+        async with pilot_app(app=wowfactor_app(), screen=ScoresScreen()) as pilot:
             screen = pilot.app.screen
-            await pilot.pause()
+            await _loaded_scores(pilot, screen)
 
             # V4 regression: the old screen crashed during row rendering and
             # was REMOVED from the stack. It must still be the active screen.
-            assert isinstance(pilot.app.screen, ViewBestScoresScreen), (
+            assert isinstance(pilot.app.screen, ScoresScreen), (
                 "screen crashed/removed during rendering (the V3 add_row bug?)"
             )
 
-            table = screen.query_one("#best_scores_table", DataTable)
+            table = screen.query_one("#scores_table", DataTable)
             rows = table_rows(table)
             # Three machines: APPLE/darwin (best 1M), AMD/linux (950k),
             # INTEL/Windows (880k) — ranked desc.
@@ -82,13 +90,13 @@ class TestBestScoresRendersNestedValues:
                 assert row["processor_model"] != "Unknown"
                 assert row["platform"] != "Unknown"
 
-    async def test_rank_cells_carry_medal_glyphs(self, nested_results_corpus, screen_nav_stack):
-        from ui.screens.views.rendering import ViewBestScoresScreen, RANK_LABELS
+    async def test_rank_cells_carry_medal_glyphs(self, nested_results_corpus):
+        from ui.screens.scores import RANK_LABELS
 
-        async with pilot_app(screen=ViewBestScoresScreen()) as pilot:
+        async with pilot_app(app=wowfactor_app(), screen=ScoresScreen()) as pilot:
             screen = pilot.app.screen
-            await pilot.pause()
-            table = screen.query_one("#best_scores_table", DataTable)
+            await _loaded_scores(pilot, screen)
+            table = screen.query_one("#scores_table", DataTable)
             rows = table_rows(table)
             # R-14: rank cells carry the color-rank-* token as runtime markup
             # (DataTable cells cannot take CSS classes); the glyph + ordinal
@@ -100,14 +108,12 @@ class TestBestScoresRendersNestedValues:
             assert "▮" in rows[0]["rank"]
 
     async def test_search_matches_cpu_platform_and_timestamp(
-        self, nested_results_corpus, screen_nav_stack
+        self, nested_results_corpus
     ):
-        from ui.screens.views.rendering import ViewBestScoresScreen
-
-        async with pilot_app(screen=ViewBestScoresScreen()) as pilot:
+        async with pilot_app(app=wowfactor_app(), screen=ScoresScreen()) as pilot:
             screen = pilot.app.screen
-            await pilot.pause()
-            table = screen.query_one("#best_scores_table", DataTable)
+            await _loaded_scores(pilot, screen)
+            table = screen.query_one("#scores_table", DataTable)
 
             # CPU model substring (case-insensitive).
             await search_screen(pilot, screen, "ryzen")
@@ -127,41 +133,37 @@ class TestBestScoresRendersNestedValues:
             # No match -> empty table, screen still alive.
             await search_screen(pilot, screen, "zzz-nothing")
             assert table_rows(table) == []
-            assert isinstance(pilot.app.screen, ViewBestScoresScreen)
+            assert isinstance(pilot.app.screen, ScoresScreen)
 
             # Clearing the search restores the full dataset.
             await search_screen(pilot, screen, "")
             assert len(table_rows(table)) == 3
 
-    async def test_filter_re_render_does_not_crash(self, nested_results_corpus, screen_nav_stack):
+    async def test_filter_re_render_does_not_crash(self, nested_results_corpus):
         """V8/DuplicateKey regression: re-rendering after a filter must work."""
-        from ui.screens.views.rendering import ViewBestScoresScreen
-
-        async with pilot_app(screen=ViewBestScoresScreen()) as pilot:
+        async with pilot_app(app=wowfactor_app(), screen=ScoresScreen()) as pilot:
             screen = pilot.app.screen
-            await pilot.pause()
+            await _loaded_scores(pilot, screen)
             # Two consecutive filters re-run add_column on the same table;
             # the old clear() (which keeps columns) raised DuplicateKey here.
             await search_screen(pilot, screen, "apple")
             await search_screen(pilot, screen, "intel")
             await search_screen(pilot, screen, "")
-            table = screen.query_one("#best_scores_table", DataTable)
+            table = screen.query_one("#scores_table", DataTable)
             assert len(table_rows(table)) == 3
             assert len(table.columns) == 6
 
 
 class TestAllScoresRendersNestedValues:
-    """ViewAllScoresScreen: real values, real search, pagination-safe re-render."""
+    """ALL-RUNS mode: real values, real search, pagination-safe re-render."""
 
-    async def test_rows_show_real_values(self, nested_results_corpus, screen_nav_stack):
-        from ui.screens.views.navigation import ViewAllScoresScreen
-
-        async with pilot_app(screen=ViewAllScoresScreen()) as pilot:
+    async def test_rows_show_real_values(self, nested_results_corpus):
+        async with pilot_app(app=wowfactor_app(), screen=ScoresScreen()) as pilot:
             screen = pilot.app.screen
-            await pilot.pause()
+            await _loaded_scores(pilot, screen, mode="all")
 
-            assert isinstance(pilot.app.screen, ViewAllScoresScreen)
-            table = screen.query_one("#all_scores_table", DataTable)
+            assert isinstance(pilot.app.screen, ScoresScreen)
+            table = screen.query_one("#scores_table", DataTable)
             rows = table_rows(table)
             assert len(rows) == 5
             # Sorted newest-first by parsed timestamp.
@@ -172,13 +174,11 @@ class TestAllScoresRendersNestedValues:
                 assert row["processor_model"] != "Unknown"
                 assert row["platform"] != "Unknown"
 
-    async def test_search_matches_cpu_and_platform(self, nested_results_corpus, screen_nav_stack):
-        from ui.screens.views.navigation import ViewAllScoresScreen
-
-        async with pilot_app(screen=ViewAllScoresScreen()) as pilot:
+    async def test_search_matches_cpu_and_platform(self, nested_results_corpus):
+        async with pilot_app(app=wowfactor_app(), screen=ScoresScreen()) as pilot:
             screen = pilot.app.screen
-            await pilot.pause()
-            table = screen.query_one("#all_scores_table", DataTable)
+            await _loaded_scores(pilot, screen, mode="all")
+            table = screen.query_one("#scores_table", DataTable)
 
             await search_screen(pilot, screen, "m2 pro")
             rows = table_rows(table)
@@ -197,28 +197,46 @@ class TestAllScoresRendersNestedValues:
             assert len(table_rows(table)) == 5
 
     async def test_page_navigation_rerenders_without_crash(
-        self, nested_results_corpus, screen_nav_stack
+        self, nested_results_corpus, monkeypatch
     ):
         """Page changes re-run add_column — must not raise DuplicateKey (V8)."""
-        from ui.screens.views.navigation import ViewAllScoresScreen
+        import ui.screens.scores as scores_module
 
-        async with pilot_app(screen=ViewAllScoresScreen()) as pilot:
+        # Force a multi-page corpus view: shrink the page size, re-render.
+        monkeypatch.setattr(scores_module, "PAGE_SIZE", 2)
+
+        async with pilot_app(app=wowfactor_app(), screen=ScoresScreen()) as pilot:
             screen = pilot.app.screen
-            await pilot.pause()
-
-            # Force a 2-page corpus view: shrink the page size, re-render.
-            screen.page_size = 2
-            screen._calculate_pages()
-            screen._update_table()
-            assert screen.total_pages == 3
+            await _loaded_scores(pilot, screen, mode="all")
+            assert screen.total_pages == 3  # 5 records / 2 per page
 
             screen.action_next_page()
             await pilot.pause()
-            rows = table_rows(screen.query_one("#all_scores_table", DataTable))
+            rows = table_rows(screen.query_one("#scores_table", DataTable))
             assert len(rows) == 2  # page 2 holds records 3-4
 
             screen.action_first_page()
             await pilot.pause()
-            rows = table_rows(screen.query_one("#all_scores_table", DataTable))
+            rows = table_rows(screen.query_one("#scores_table", DataTable))
             assert len(rows) == 2
             assert rows[0]["timestamp"] == "2026-01-05 10:00:00"
+
+    async def test_best_and_all_modes_share_one_column_set(
+        self, nested_results_corpus
+    ):
+        """The merge promise (plan §4.3): same table, same columns, both modes."""
+        async with pilot_app(app=wowfactor_app(), screen=ScoresScreen()) as pilot:
+            screen = pilot.app.screen
+            await _loaded_scores(pilot, screen)
+            table = screen.query_one("#scores_table", DataTable)
+            best_columns = {key for key in table.columns}
+            best_rows = len(table_rows(table))
+
+            await _loaded_scores(pilot, screen, mode="all")
+            all_columns = {key for key in table.columns}
+            all_rows = len(table_rows(table))
+
+            assert best_columns == all_columns
+            assert best_rows == 3   # one row per machine
+            assert all_rows == 5    # every result
+            assert best_rows != all_rows

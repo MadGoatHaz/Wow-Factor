@@ -1,15 +1,29 @@
+"""MainMenuScreen — the front door (plan §4.1).
+
+R-04..R-13 consolidation: the menu now links EVERY reachable screen (run /
+scores / compare / insights / profiles / settings / help) — audit C6 requires
+every registered screen to be reachable from here. The vestigial
+``Awaiting command>`` Static (``#command_prompt``) is deleted; the status strip
+replaces it with real data from the typed ``ResultIndex`` (threaded worker,
+``SCANNING…`` until it resolves — R-05).
+
+Empty state: zero valid results → the strip reads ``NO RESULTS YET — run a
+benchmark to begin`` and the result-dependent VIEW/DATA buttons render
+disabled with a ``requires ≥1 result`` hint (plan §4.1).
+
+``escape`` opens the quit ``ConfirmModal`` (plan §4.1 bindings); ``q``/
+``ctrl+q`` quit directly.
+"""
+
 from textual.app import ComposeResult
+from textual.containers import Container, VerticalScroll
 from textual.widgets import Button, Footer, Static
-from textual.containers import Container
 
 # Import shared components to avoid circular imports
 from ui.shared import WowFactorHeader
 
-# R-14: the front door was entirely unstyled. Display-level banner uses the
-# README figlet block (AsciiLogo does NOT exist in Textual 8.2.8 — verified at
-# runtime: `from textual.widgets import AsciiLogo` raises ImportError), so the
-# banner is a Static with the block lettering as content. Section separators
-# are ▓▒░ dither rules (.scanline-rule), zero perf cost.
+# R-14: the front door banner uses the README figlet block as a Static
+# (AsciiLogo does NOT exist in Textual 8.2.8 — runtime-verified ImportError).
 _BANNER_FIGLET = r"""
  __      __               ___________              __
 /  \    /  \______  _  __ \_   _____/____    _____/  |_  ___________
@@ -28,89 +42,133 @@ SCANLINE_RULE = "▓▒░" * 20
 from core.results import get_index
 
 from .base_screen import BaseScreen
+from .confirmation import ConfirmModal
+
+#: Buttons that require at least one valid result (disabled when empty).
+_RESULT_DEPENDENT_BUTTONS = ("nav_scores", "nav_compare", "nav_insights")
 
 
 class MainMenuScreen(BaseScreen):
+    #: ``b``/``escape`` open the quit confirm: the menu is the ROOT screen,
+    #: so there is no "back" — the inherited ``b``→go_back binding is replaced
+    #: (same-key subclass override, runtime-verified) to keep the footer
+    #: honest about what the keys do.
     BINDINGS = [
-        ("q", "quit_app", "Quit"),
+        ("ctrl+q", "quit_app", "Quit"),
+        ("b", "quit_confirm", "Exit"),
+        ("escape", "quit_confirm", "Exit"),
     ]
 
     def compose(self) -> ComposeResult:
-        with Container(classes="main-menu-container"):
+        # VerticalScroll: the banner + 8 action buttons + section rules exceed
+        # a 32-row terminal (the pre-revamp menu had the same latent overflow
+        # — nothing ever clicked its lower buttons). Scrolling keeps every
+        # action reachable at any terminal size.
+        with VerticalScroll(classes="main-menu-container"):
             yield WowFactorHeader(id="app-header")
             with Container(classes="pixel-border"):
                 yield Static(BANNER_FIGLET, classes="neon-title menu-banner")
             yield Static(SCANLINE_RULE, classes="scanline-rule")
+            yield Static("SCANNING…", id="status_strip")
             with Container(classes="menu-grid neon-panel"):
-                yield Button("Run New Benchmark", id="run_single_benchmark", variant="primary", classes="action-btn")
-                yield Button("Run Batch Benchmark", id="run_batch_benchmark", variant="primary", classes="action-btn")
+                yield Static("RUN", classes="section-title")
+                yield Button("Run Benchmark", id="nav_run", variant="primary",
+                             classes="action-btn")
                 yield Static(SCANLINE_RULE, classes="scanline-rule")
-                yield Button("View Best Score per Machine", id="view_best_scores", variant="primary", classes="action-btn")
-                yield Button("Compare a Specific CPU", id="compare_cpu", variant="primary", classes="action-btn")
-                yield Button("View All Scores (Full List)", id="view_all_scores", variant="primary", classes="action-btn")
-                yield Button("View Analytics", id="view_analytics", variant="primary", classes="action-btn")
-                yield Button("View Trends", id="view_trends", variant="primary", classes="action-btn")
+                yield Static("VIEW", classes="section-title")
+                yield Button("Scores & Rankings", id="nav_scores", variant="primary",
+                             classes="action-btn")
+                yield Button("Compare CPUs", id="nav_compare", variant="primary",
+                             classes="action-btn")
+                yield Button("Insights (Distribution / Trend / Stats)",
+                             id="nav_insights", variant="primary",
+                             classes="action-btn")
                 yield Static(SCANLINE_RULE, classes="scanline-rule")
-                yield Button("Clear Invalid Scores", id="clear_invalid_confirm", variant="error", classes="action-btn")
+                yield Static("DATA", classes="section-title")
+                yield Button("Profiles", id="nav_profiles", variant="primary",
+                             classes="action-btn")
+                yield Button("Settings", id="nav_settings", variant="primary",
+                             classes="action-btn")
                 yield Static(SCANLINE_RULE, classes="scanline-rule")
-                yield Button("Manage Profiles", id="manage_profiles", variant="primary", classes="action-btn")
-                yield Button("Quit", id="quit_app", variant="default", classes="action-btn")
-            yield Static("Awaiting command>", id="command_prompt")
+                yield Static("SYSTEM", classes="section-title")
+                yield Button("Help", id="nav_help", variant="default",
+                             classes="action-btn")
+                yield Button("Quit", id="nav_quit", variant="default",
+                             classes="action-btn")
+            yield Static("", id="empty_hint", classes="form-error")
         yield Footer()
 
     def on_mount(self) -> None:
-        self.query_one("#app-header", WowFactorHeader).update_title("BENCHMARK INTERFACE")
+        self.query_one("#app-header", WowFactorHeader).update_title(
+            "BENCHMARK INTERFACE"
+        )
+        self.query_one("#empty_hint", Static).display = False
+        # R-05: threaded worker; the strip shows SCANNING… until it resolves.
+        self.run_worker(
+            self._load_counts, thread=True, group="data_loading", exclusive=True
+        )
 
-    def action_quit_app(self) -> None:
-        self.app.exit()
-
-    def on_button_pressed(self, event: Button.Pressed) -> None:
-        """Handle button presses on this screen."""
-        if event.button.id == "quit_app":
-            self.action_quit_app()
-        elif event.button.id == "run_single_benchmark":
-            self.navigation.navigate_to("run_single_benchmark")
-            event.stop() # Stop event propagation
-        elif event.button.id == "run_batch_benchmark":
-            self.navigation.navigate_to("run_batch_benchmark")
-            event.stop() # Stop event propagation
-        elif event.button.id == "view_best_scores":
-            self.navigation.navigate_to("view_best_scores")
-            event.stop() # Stop event propagation
-        elif event.button.id == "view_all_scores":
-            self.navigation.navigate_to("view_all_scores")
-            event.stop() # Stop event propagation
-        elif event.button.id == "clear_invalid_confirm":
-            # Count invalid + corrupt files via the typed index contract
-            # (R-03: replaces an inline json.load scan that hand-rolled the
-            # nested schema check; repeat clicks are now mtime-cached).
+    def _load_counts(self) -> None:
+        try:
             index = get_index()
             index.refresh()
             counts = index.counts()
-            self.navigation.navigate_to(
-                "clear_invalid_confirm",
-                invalid_count=counts.invalid + counts.corrupt,
+        except Exception:
+            self.app.call_from_thread(self._render_strip_error)
+            return
+        self.app.call_from_thread(self._render_strip, counts)
+
+    def _render_strip_error(self) -> None:
+        self.query_one("#status_strip", Static).update(
+            "✘ Could not scan benchmark results"
+        )
+
+    def _render_strip(self, counts) -> None:
+        strip = self.query_one("#status_strip", Static)
+        if counts.valid == 0:
+            strip.update("NO RESULTS YET — run a benchmark to begin")
+            # Empty state (plan §4.1): result-dependent sections disabled.
+            for button_id in _RESULT_DEPENDENT_BUTTONS:
+                self.query_one(f"#{button_id}", Button).disabled = True
+            hint = self.query_one("#empty_hint", Static)
+            hint.update("Scores / Compare / Insights require ≥1 result")
+            hint.add_class("visible")
+            return
+        last = counts.last_timestamp or "—"
+        strip.update(
+            f"{counts.valid} runs · {counts.unique_cpus} CPUs · "
+            f"{counts.unique_platforms} platforms · last run {last}"
+        )
+
+    # ------------------------------------------------------------ navigation
+
+    def action_quit_confirm(self) -> None:
+        """escape — the quit ConfirmModal (plan §4.1)."""
+        self.app.push_screen(
+            ConfirmModal(
+                title="EXIT WOWFACTOR",
+                body="Exit the application?",
+                confirm_label="Exit",
+                action="QUIT",
             )
-            event.stop() # Stop event propagation
-        elif event.button.id == "manage_profiles":
-            from core.config import config_manager, BenchmarkProfile
-            profiles = config_manager.get_all_profiles()
-            profile_names = list(profiles.keys())
-            
-            if not profile_names:
-                self.navigation.navigate_to("profile_selection", create_new=True)
-            else:
-                self.navigation.navigate_to("profile_selection", profiles=profile_names)
-            event.stop() # Stop event propagation
-        elif event.button.id == "compare_cpu":
-            self.navigation.navigate_to("compare_cpu")
-            event.stop() # Stop event propagation
-        elif event.button.id == "view_analytics":
-            self.navigation.navigate_to("analytics")
-            event.stop()
-        elif event.button.id == "view_trends":
-            self.navigation.navigate_to("trends_chart")
-            event.stop()
-        else: # For other buttons, replace direct prompt update with notification service
-            self.navigation.notify(f"Command: {event.button.label} selected", type="info")
-            event.stop() # Stop event propagation for other buttons too
+        )
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        button_id = event.button.id
+        event.stop()
+        if button_id == "nav_run":
+            self.navigation.navigate_to("run")
+        elif button_id == "nav_scores":
+            self.navigation.navigate_to("scores")
+        elif button_id == "nav_compare":
+            self.navigation.navigate_to("compare")
+        elif button_id == "nav_insights":
+            self.navigation.navigate_to("insights")
+        elif button_id == "nav_profiles":
+            self.navigation.navigate_to("profiles")
+        elif button_id == "nav_settings":
+            self.navigation.navigate_to("settings")
+        elif button_id == "nav_help":
+            self.navigation.navigate_to("help")
+        elif button_id == "nav_quit":
+            self.action_quit_app()

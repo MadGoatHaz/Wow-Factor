@@ -86,18 +86,42 @@ class ScreenWithServices:
 class BaseScreen(ScreenWithServices, TextualScreen):
     """
     Template class for extracted screens with service injection.
-    
+
     This base class combines:
     - ScreenWithServices: For dependency injection via services mixin
-    - TextualScreen: The base Textual screen class
-    
-    Subclasses should override the on_show() method to implement
-    their specific UI logic and use get_service()/has_service()
-    for accessing dependencies.
+    - TextualScreen: The base Textual Screen class
+
+    R-04..R-13 (plan §3.3): the action vocabulary is HARMONIZED here — every
+    screen gets ``go_back``, ``quit_app`` and ``help`` plus the matching
+    bindings (``b``/``escape`` back, ``q`` quit, ``?`` help). Subclasses that
+    need a different escape behaviour (the main menu's quit-confirm) override
+    the key; Textual resolves same-key subclass bindings over the base ones
+    (runtime-verified). Modals do NOT inherit this class — ``ModalScreen``
+    supplies its own dismiss, and 8.2.8 bare modals do not escape-dismiss
+    (runtime-verified), so each modal binds escape explicitly.
     """
-    
+
+    BINDINGS = [
+        ("b", "go_back", "Back"),
+        ("escape", "go_back", "Back"),
+        ("q", "quit_app", "Quit"),
+        ("?", "help", "Help"),
+    ]
+
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
+
+    def action_go_back(self) -> None:
+        """Pop back to the previous screen (unified across all screens)."""
+        self.navigation.go_back()
+
+    def action_quit_app(self) -> None:
+        """Exit the application (unified across all screens)."""
+        self.app.exit()
+
+    def action_help(self) -> None:
+        """Open the help screen (unified across all screens)."""
+        self.navigation.navigate_to("help")
 
     def compose(self) -> ComposeResult:
         """
@@ -114,7 +138,7 @@ class BaseScreen(ScreenWithServices, TextualScreen):
     def on_show(self) -> None:
         """
         Called when the screen is shown.
-        
+
         Override this method in subclasses to implement
         initialization logic that requires service access.
         """

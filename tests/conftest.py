@@ -20,9 +20,25 @@ if str(project_root) not in sys.path:
 
 
 class MockApp:
-    """Minimal mock app for NavigationManager initialization."""
+    """Minimal mock app for NavigationManager initialization.
 
-    SCREENS: dict = {"loading_overlay": MagicMock}
+    R-04..R-13: the SCREENS keys mirror the consolidated registry in
+    ``ui.app.WowFactorTUI`` (the old ``loading_overlay`` key died with the
+    overlay chunk — R-05).
+    """
+
+    SCREENS: dict = {
+        "main_menu": MagicMock,
+        "run": MagicMock,
+        "scores": MagicMock,
+        "compare": MagicMock,
+        "insights": MagicMock,
+        "profiles": MagicMock,
+        "settings": MagicMock,
+        "help": MagicMock,
+        "confirm": MagicMock,
+        "goto": MagicMock,
+    }
     screen_stack: list = []
     current_screen = None
 
@@ -97,11 +113,13 @@ async def pilot_app(app=None, screen=None, *, size=TEST_SIZE, **run_test_kwargs)
         screen: A ``Screen`` instance **or class** pushed after boot and awaited once,
             so the caller observes a mounted screen rather than a mid-push stack.
         size: Pilot terminal size. Defaults to :data:`TEST_SIZE`.
-        **run_test_kwargs: forwarded to ``App.run_test()`` (e.g. ``headless=True``).
+        **run_test_kwargs: forwarded to ``App.run_test()`` (e.g. ``headless=True``,
+            ``notifications=True`` — REQUIRED for tests that assert toasts,
+            because ``run_test`` defaults to ``notifications=False``).
 
     Usage::
 
-        async with pilot_app(ViewAllScoresScreen()) as pilot:
+        async with pilot_app(ScoresScreen()) as pilot:
             assert pilot.app.screen.query_one("#pagination_info")
     """
     if app is None:
@@ -113,6 +131,30 @@ async def pilot_app(app=None, screen=None, *, size=TEST_SIZE, **run_test_kwargs)
             pilot.app.push_screen(instance)
             await pilot.pause()
         yield pilot
+
+
+async def pause_until(pilot, predicate, *, timeout_s: float = 5.0):
+    """Pause the pilot repeatedly until ``predicate()`` is True.
+
+    R-05 screens load disk data on THREAD workers and deliver via
+    ``call_from_thread``; a single ``pilot.pause()`` can observe the queue
+    before the worker finished. This helper loops pause + short sleep so
+    behaviour tests converge deterministically. Raises ``AssertionError`` on
+    timeout (a hung worker is a failure, not a silent pass).
+    """
+    import asyncio
+    import time
+
+    deadline = time.monotonic() + timeout_s
+    while not predicate():
+        await pilot.pause()
+        if time.monotonic() > deadline:
+            raise AssertionError(
+                "pause_until: predicate never became true within "
+                f"{timeout_s}s — the worker did not deliver"
+            )
+        await asyncio.sleep(0.01)
+    return True
 
 
 @pytest.fixture
@@ -188,40 +230,3 @@ def nested_results_corpus(tmp_path, monkeypatch):
     monkeypatch.setattr(benchmark, "_cache", type(benchmark._cache)())
     monkeypatch.setattr(results, "BENCHMARK_DIR", str(target))
     return target
-
-
-@pytest.fixture
-def screen_nav_stack():
-    """Point the NavigationManager singleton at a minimal stack app for pilots.
-
-    The score screens push/pop the registered ``loading_overlay`` screen
-    through NavigationManager inside their synchronous ``load_data()``. This
-    provides the SCREENS registry and stack bookkeeping those calls need
-    without booting a second real App. The previous singleton app reference
-    is restored afterwards, so test order cannot leak state.
-    """
-    from ui.navigation import NavigationManager
-    from ui.screens.overlay import LoadingOverlay
-
-    class _NavStackApp:
-        SCREENS = {"loading_overlay": LoadingOverlay}
-
-        def __init__(self):
-            self.screen_stack = []
-
-        @property
-        def screen(self):
-            return self.screen_stack[-1] if self.screen_stack else None
-
-        def push_screen(self, screen):
-            self.screen_stack.append(screen)
-
-        def pop_screen(self):
-            if self.screen_stack:
-                self.screen_stack.pop()
-
-    manager = NavigationManager()
-    previous_app = manager._app
-    manager.initialize(_NavStackApp())
-    yield manager
-    manager._app = previous_app

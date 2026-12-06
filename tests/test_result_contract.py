@@ -50,15 +50,14 @@ WATCHED_NAMES = frozenset({"score", "scores", "result", "results", "data", "raw"
 #: ``import json`` allow-list: (file relative to ui/, enclosing function or
 #: "<module>"). Each entry is export/report plumbing owned by a LATER chunk
 #: that deletes or rewires it — the lint fails on any NEW json import.
-JSON_ALLOWLIST = {
-    ("app.py", "_write_json"): (
-        "DataExportMixin._write_json — the mixin is deleted in R-07 (plan §6.2)."
-    ),
-    ("screens/analytics.py", "_generate_analytics_report"): (
-        "hand-rolled analytics report export — rewired to AnalyticsExporter "
-        "in R-08 (plan §9)."
-    ),
-}
+#:
+#: R-07/R-08 emptied this list: ``DataExportMixin._write_json`` died with the
+#: mixin (export now lives in ``core/exporters.export_results``), and the
+#: hand-rolled ``analytics._generate_analytics_report`` json.dump died with
+#: the AnalyticsScreen rewrite (reports go through ``AnalyticsExporter``).
+#: No ``ui/`` module may import json again without a NEW, chunk-attributed
+#: entry here.
+JSON_ALLOWLIST: dict[tuple[str, str], str] = {}
 
 
 def _root_name(node: ast.AST) -> str | None:

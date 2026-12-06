@@ -1,64 +1,201 @@
-"""
-Confirmation screen module.
+"""Generic destructive-action confirmation modal (R-06, plan §4.9).
 
-Provides confirmation dialogs for destructive actions like clearing invalid scores.
+Replaces the bespoke ``ClearInvalidScoresConfirmationScreen`` AND kills the
+unreachable ``ClearInvalidScoresResultScreen``: the result of a confirmed
+destructive action is reported through ``app.notify()`` on the calling screen —
+there is no separate result screen anymore (audit C6 pile, emptied).
+
+Textual facts verified at runtime (work/scratch/probe_r04_verify.log,
+probe_notify_verified.log):
+  * ``ModalScreen`` lives in ``textual.screen``, NOT ``textual.containers``;
+  * a BARE ``ModalScreen`` does NOT dismiss on escape — this modal binds
+    escape/``n`` explicitly;
+  * ``dismiss(result)`` delivers the result to the ``push_screen`` callback.
+
+The modal runs the REAL core operation on confirm (audit D1: "Clear Invalid
+Scores" used to delete nothing) and reports the real count.
 """
 
+from __future__ import annotations
+
+from typing import Optional
+
+from textual import on
 from textual.app import ComposeResult
+from textual.binding import Binding
 from textual.containers import Container, Horizontal
-from textual.message import Message
-from textual.widgets import Static, Button, Footer, Footer
-
-from ui.screens.base_screen import BaseScreen
-from ui.shared import WowFactorHeader, app_gradient_ramp, colorize_text_gradient
+from textual.screen import ModalScreen
+from textual.widgets import Button, Static
 
 
-class ClearInvalidScoresConfirmationScreen(BaseScreen):
+class ConfirmModal(ModalScreen[bool]):
+    """One generic confirmation for every destructive action.
+
+    Args:
+        title: Headline shown in the dialog.
+        body: Explanation text (may include the affected count).
+        confirm_label: Label of the confirm button.
+        action: Which real operation to run on confirm:
+            ``CLEAR_INVALID`` — delete invalid/corrupt result files and report
+            the real count via ``app.notify``;
+            ``DELETE_PROFILE`` — delete the profile named by ``target``;
+            ``QUIT_MIDRUN`` / ``QUIT`` — exit the application.
+        count: Optional affected-file count for the body text.
+        target: Optional profile name for ``DELETE_PROFILE``.
+
+    Hosts learn the outcome through the ``push_screen`` callback (Textual
+    delivers the ``dismiss`` result to it — runtime-verified); no separate
+    ``on_done`` plumbing exists.
     """
-    Confirmation screen for clearing invalid benchmark scores.
-    Displays the count of invalid files and asks user to confirm deletion.
-    """
-    def __init__(self, invalid_count: int = 0, **kwargs):
-        super().__init__(**kwargs)
-        self.invalid_count = invalid_count
 
     BINDINGS = [
-        ("y", "confirm_clear", "Confirm Clear"),
-        ("n", "cancel_clear", "Cancel"),
-        ("q", "quit_app", "Quit"),
+        Binding("enter", "confirm", "Confirm"),
+        Binding("escape", "cancel", "Cancel"),
+        Binding("n", "cancel", "Cancel"),
     ]
 
+    CSS = """
+    ConfirmModal {
+        align: center middle;
+    }
+
+    #confirm-dialog {
+        width: 64;
+        height: auto;
+        border: heavy $border-strong;
+        background: $bg-card;
+        padding: 1 2;
+    }
+
+    #confirm-title {
+        text-style: bold;
+        color: $color-error;
+        text-align: center;
+        margin-bottom: 1;
+    }
+
+    #confirm-body {
+        color: $text-primary;
+        text-align: center;
+        margin-bottom: 1;
+    }
+
+    #confirm-buttons {
+        width: 100%;
+        height: auto;
+        align-horizontal: center;
+    }
+
+    #confirm-buttons Button {
+        margin: 0 1;
+        min-width: 16;
+    }
+    """
+
+    def __init__(
+        self,
+        *,
+        title: str,
+        body: str,
+        confirm_label: str = "Confirm",
+        action: str = "QUIT",
+        count: Optional[int] = None,
+        target: Optional[str] = None,
+    ) -> None:
+        super().__init__()
+        self._title = title
+        self._body = body
+        self._confirm_label = confirm_label
+        self._action = action
+        self._count = count
+        self._target = target
+
     def compose(self) -> ComposeResult:
-        with Container():
-            yield WowFactorHeader(id="app-header")
-            yield Static(
-                colorize_text_gradient("CLEAR INVALID SCORES", app_gradient_ramp(self.app)),
-                classes="title"
-            )
-            yield Static(f"Found {self.invalid_count} invalid score file(s).", id="info_display")
-            yield Static("Are you sure you want to delete them?", id="confirm_message")
-            with Horizontal(classes="action-buttons"):
-                yield Button("Yes, Clear All", id="confirm_clear", variant="error")
-                yield Button("Cancel", id="cancel_clear", variant="default")
-        yield Footer()
+        with Container(id="confirm-dialog"):
+            yield Static(self._title, id="confirm-title")
+            yield Static(self._body, id="confirm-body")
+            with Horizontal(id="confirm-buttons"):
+                yield Button(
+                    self._confirm_label, id="confirm_yes", variant="error"
+                )
+                yield Button("Cancel", id="confirm_no", variant="default")
 
     def on_mount(self) -> None:
-        self.query_one("#app-header", WowFactorHeader).update_title("CLEAR INVALID SCORES CONFIRMATION")
+        # Defensive: a programmatically dismissed modal can reach on_mount
+        # before its children are composed (runtime-observed NoMatches when
+        # action_confirm() fires between push_screen and the first refresh).
+        # Focusing the default button must never crash the app.
+        try:
+            self.query_one("#confirm_yes", Button).focus()
+        except Exception:  # noqa: BLE001 — pre-compose dismissal edge
+            pass
 
-    def action_confirm_clear(self) -> None:
-        # Post message to parent screen that user confirmed
-        self.post_message(ClearInvalidScoresConfirmed(self.invalid_count))
-        self.app.pop_screen()
+    # -- bindings -----------------------------------------------------------
 
-    def action_cancel_clear(self) -> None:
-        self.app.pop_screen()
+    def action_confirm(self) -> None:
+        self._confirm()
 
+    def action_cancel(self) -> None:
+        self.dismiss(False)
 
-class ClearInvalidScoresConfirmed(Message):
-    """
-    Message posted when user confirms clearing invalid scores.
-    Contains the count of files that will be deleted.
-    """
-    def __init__(self, file_count: int):
-        self.file_count = file_count
-        super().__init__()
+    # -- buttons --------------------------------------------------------------
+
+    @on(Button.Pressed, "#confirm_yes")
+    def _handle_confirm(self, event: Button.Pressed) -> None:
+        event.stop()
+        self._confirm()
+
+    @on(Button.Pressed, "#confirm_no")
+    def _handle_cancel(self, event: Button.Pressed) -> None:
+        event.stop()
+        self.dismiss(False)
+
+    # -- the real operation ----------------------------------------------------
+
+    def _confirm(self) -> None:
+        ran = True
+        if self._action == "CLEAR_INVALID":
+            ran = self._clear_invalid_scores()
+        elif self._action == "DELETE_PROFILE":
+            ran = self._delete_profile()
+        elif self._action in ("QUIT_MIDRUN", "QUIT"):
+            # Honest wording contract (plan §3.3): the app exits. R-10 landed
+            # the cooperative stop event, so a mid-run exit terminates the
+            # workload; partial results are never saved (execute_single_
+            # benchmark_run skips the save when the stop event is set).
+            self.app.exit()
+        else:
+            raise ValueError(f"Unknown ConfirmModal action: {self._action!r}")
+        self.dismiss(ran)
+
+    def _clear_invalid_scores(self) -> bool:
+        """Delete invalid/corrupt result files; report the REAL count (D1)."""
+        from core.benchmark import cleanup_invalid_scores
+        from core.results import get_index
+
+        deleted = cleanup_invalid_scores()
+        # Keep the shared index honest so counts refresh everywhere.
+        get_index().refresh()
+        if deleted:
+            self.app.notify(
+                f"Deleted {len(deleted)} invalid file(s).", severity="success"
+            )
+        else:
+            self.app.notify(
+                "No invalid score files found.", severity="warning"
+            )
+        return True
+
+    def _delete_profile(self) -> bool:
+        """Delete the target profile through ConfigManager (D24)."""
+        config = getattr(self.app, "config_manager", None)
+        if config is None:
+            from core.config import config_manager as config  # type: ignore[no-redef]
+        target = self._target or ""
+        if config.delete_profile(target):
+            self.app.notify(f"Deleted profile '{target}'.", severity="success")
+            return True
+        self.app.notify(
+            f"Could not delete profile '{target}'.", severity="error"
+        )
+        return False

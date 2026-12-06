@@ -84,12 +84,13 @@ class TestPilotApp:
 
 @pytest.mark.parametrize("screen_module,screen_class", [
     ("ui.screens.main_menu", "MainMenuScreen"),
-    ("ui.screens.benchmark", "RunSingleBenchmarkScreen"),
-    ("ui.screens.benchmark", "RunBatchBenchmarkScreen"),
-    ("ui.screens.views.navigation", "ViewAllScoresScreen"),
+    ("ui.screens.benchmark", "BenchmarkScreen"),
+    ("ui.screens.scores", "ScoresScreen"),
     ("ui.screens.views.charts", "CompareCPUScreen"),
-    ("ui.screens.analytics", "AnalyticsScreen"),
-    ("ui.screens.analytics", "TrendsChartScreen"),
+    ("ui.screens.analytics", "InsightsScreen"),
+    ("ui.screens.profiles", "ProfilesScreen"),
+    ("ui.screens.settings", "SettingsScreen"),
+    ("ui.screens.help", "HelpScreen"),
 ])
 async def test_screen_mounts_under_the_harness(screen_module, screen_class):
     """Each screen composes without raising under a real pilot.

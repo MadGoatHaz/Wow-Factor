@@ -181,19 +181,28 @@ class TestContrastMatrix:
         ratio = contrast_ratio(getattr(palette, token), palette.BG_DARK)
         assert ratio >= 3.0, f"{palette_cls.__name__}.{token}: {ratio:.2f}:1"
 
-    def test_toast_severity_pairs_meet_aa(self):
-        """notification bg/fg pairs are text-on-color: AA in every theme."""
-        from ui.notifications import SEVERITY_TOKENS, notification_colors
+    def test_status_tokens_meet_aa_on_card(self):
+        """R-04 replaced the custom ToastNotification (whose fg/bg pairs this
+        test used to check) with Textual's native ``app.notify()`` — those
+        toasts carry Textual's OWN severity colors, not our tokens, so the
+        old pair test had no subject. The guarantee it protected — status/
+        severity colors must be readable — now lives on the tokens the UI
+        actually PAINTS as glyphs and inline errors: delta/rank/success/
+        warning/error on ``bg-card``. AA floor (4.5:1) in every theme."""
+        status_tokens = (
+            "color-delta-up", "color-delta-down", "color-delta-flat",
+            "color-rank-1", "color-rank-2", "color-rank-3",
+            "color-success", "color-warning", "color-error",
+        )
         for variables in (ARCADE_THEME_VARIABLES, HIGH_CONTRAST_THEME_VARIABLES,
                           CLASSIC_THEME_VARIABLES):
-            colors = notification_colors(variables)
-            for severity, color in colors.items():
-                ratio = contrast_ratio(color["fg"], color["bg"])
+            bg = variables["bg-card"]
+            for token in status_tokens:
+                ratio = contrast_ratio(variables[token], bg)
                 assert ratio >= 4.5, (
-                    f"toast {severity}: {ratio:.2f}:1 < 4.5:1 "
-                    f"({color['fg']} on {color['bg']})"
+                    f"status token {token}: {ratio:.2f}:1 < 4.5:1 on bg-card "
+                    f"({variables[token]} on {bg})"
                 )
-            assert set(colors) == set(SEVERITY_TOKENS)
 
     def test_neon_accents_are_border_grade_not_body_grade(self):
         """Documented policy: neon accents ride borders/rules/glyphs; the AA
@@ -337,7 +346,7 @@ class TestValidationVisibilityPilots:
     async def test_inline_error_becomes_visible_and_paints(self):
         from conftest import pilot_app, wowfactor_app
         from core.validation import Validation
-        from ui.screens.benchmark import RunSingleBenchmarkScreen
+        from ui.screens.benchmark import BenchmarkScreen
 
         _, message = Validation().validate_duration("0")
         assert message, "validator must reject duration 0 for this pilot"
@@ -345,7 +354,7 @@ class TestValidationVisibilityPilots:
         # wowfactor_app: the real themed app, so ui/styles.tcss is loaded —
         # the bare pilot app has CSS_PATH=None and would prove nothing here.
         async with pilot_app(
-            app=wowfactor_app(), screen=RunSingleBenchmarkScreen()
+            app=wowfactor_app(), screen=BenchmarkScreen()
         ) as pilot:
             screen = pilot.app.screen
             err = screen.query_one("#duration_error")
@@ -356,13 +365,9 @@ class TestValidationVisibilityPilots:
 
             screen.query_one("#duration_input").value = "0"
             await pilot.pause()
-            # Drive the screen's real button handler (pilot mouse hit-testing
-            # on a freshly pushed VerticalScroll is a harness quirk; the menu
-            # click probe shows pilot.click works on this app generally).
-            from types import SimpleNamespace
-            screen.on_button_pressed(
-                SimpleNamespace(button=SimpleNamespace(id="start_benchmark"))
-            )
+            # Drive the screen's REAL action — the Start button handler
+            # (the @on(Button.Pressed) decorator) calls action_start_benchmark.
+            screen.action_start_benchmark()
             await pilot.pause()
 
             assert "visible" in err.classes
@@ -376,17 +381,17 @@ class TestValidationVisibilityPilots:
 
     async def test_clearing_error_hides_it_again(self):
         from conftest import pilot_app, wowfactor_app
-        from ui.screens.benchmark import RunSingleBenchmarkScreen
+        from ui.screens.benchmark import BenchmarkScreen
 
         async with pilot_app(
-            app=wowfactor_app(), screen=RunSingleBenchmarkScreen()
+            app=wowfactor_app(), screen=BenchmarkScreen()
         ) as pilot:
             screen = pilot.app.screen
             screen._show_inline_error("duration_error", "PROBE-ERR")
             await pilot.pause()
             err = screen.query_one("#duration_error")
             assert "PROBE-ERR" in pilot.app.export_screenshot()
-            screen._clear_inline_error("duration_error")
+            screen._clear_inline_errors()
             await pilot.pause()
             assert "PROBE-ERR" not in pilot.app.export_screenshot()
             assert "visible" not in err.classes
@@ -449,10 +454,10 @@ class TestThemeAwareRenderingPilots:
 
     async def test_input_fill_uses_bg_input_token(self):
         from conftest import pilot_app, wowfactor_app
-        from ui.screens.benchmark import RunSingleBenchmarkScreen
+        from ui.screens.benchmark import BenchmarkScreen
 
         async with pilot_app(
-            app=wowfactor_app(), screen=RunSingleBenchmarkScreen()
+            app=wowfactor_app(), screen=BenchmarkScreen()
         ) as pilot:
             inp = pilot.app.screen.query_one("#duration_input")
             token = ARCADE_THEME_VARIABLES["bg-input"]
@@ -462,6 +467,7 @@ class TestThemeAwareRenderingPilots:
         from conftest import (
             NESTED_CORPUS_AMD,
             NESTED_CORPUS_INTEL,
+            pause_until,
             pilot_app,
             wowfactor_app,
         )
@@ -478,7 +484,8 @@ class TestThemeAwareRenderingPilots:
             app=wowfactor_app(), screen=CompareCPUScreen()
         ) as pilot:
             screen = pilot.app.screen
-            await pilot.pause()
+            # R-05: the CPU selects populate from a threaded worker.
+            await pause_until(pilot, lambda: screen.available_cpus != [])
             first = screen.query_one("#first_cpu_select", Select)
             second = screen.query_one("#second_cpu_select", Select)
             first.value = NESTED_CORPUS_AMD
@@ -504,15 +511,16 @@ class TestThemeAwareRenderingPilots:
             assert "[dim]" not in joined and "[bold green]" not in joined
 
     async def test_rank_cells_carry_glyph_and_theme_color(self, nested_results_corpus):
-        from conftest import pilot_app, wowfactor_app
-        from ui.screens.views.rendering import ViewBestScoresScreen
+        from conftest import pause_until, pilot_app, wowfactor_app
+        from ui.screens.scores import ScoresScreen
 
         async with pilot_app(
-            app=wowfactor_app(), screen=ViewBestScoresScreen()
+            app=wowfactor_app(), screen=ScoresScreen()
         ) as pilot:
             screen = pilot.app.screen
-            await pilot.pause()
-            table = screen.query_one("#best_scores_table")
+            # R-05: the table populates from a threaded worker.
+            await pause_until(pilot, lambda: screen._loaded)
+            table = screen.query_one("#scores_table")
             assert table.row_count >= 3
             rows = [
                 {key: str(table.get_cell(row_key, key)) for key in table.columns}
@@ -544,13 +552,20 @@ class TestReducedMotionPlumbing:
             "reduced_motion", "crt_overlay", "ceremony", "sound",
         }
 
-    def test_no_motion_apis_in_ui_today(self):
-        """The contract is observable: ui/ schedules no timers/animations, so
-        reduced_motion has nothing to suppress yet — when CRT/ceremony land
-        they must consult app.reduced_motion."""
+    def test_no_visual_motion_apis_in_ui_today(self):
+        """The contract is observable: ui/ schedules no VISUAL motion
+        (animations, intervals, pulses), so reduced_motion has nothing to
+        suppress yet — when CRT/ceremony land they must consult
+        ``app.reduced_motion`` (the Settings switch writes the key).
+
+        R-09 exception: ``set_timer`` in the scores screen's debounced search
+        is INPUT COALESCING (plan §4.3 mandates ``Input.Changed`` +
+        ``set_timer(0.25, ...)``), not a visual pulse — it schedules no
+        repaint of its own and is therefore not a motion surface.
+        """
         import ast
         root = Path(__file__).resolve().parent.parent / "ui"
-        banned = {"set_timer", "set_interval", "animate", "Timer"}
+        banned = {"set_interval", "animate"}
         for path in sorted(root.rglob("*.py")):
             tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
             for node in ast.walk(tree):

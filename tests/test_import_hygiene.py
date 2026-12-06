@@ -330,22 +330,20 @@ class TestScreenComposeResolves:
     def test_every_screen_class_is_discovered(self):
         screens = _screen_classes()
         assert screens, "no Screen subclasses discovered — discovery is broken"
-        # Sanity: the registry's screens are all in here.
+        # Sanity: the consolidated registry's screens are all in here
+        # (R-04..R-13: 8 screens + 2 modals).
         names = {c.__name__ for _, c in screens}
         for expected in (
             "MainMenuScreen",
-            "RunSingleBenchmarkScreen",
-            "RunBatchBenchmarkScreen",
-            "ViewBestScoresScreen",
-            "ViewAllScoresScreen",
+            "BenchmarkScreen",
+            "ScoresScreen",
             "CompareCPUScreen",
-            "AnalyticsScreen",
-            "TrendsChartScreen",
-            "ProfileSelectionScreen",
-            "ProfileCreationScreen",
-            "LoadingOverlay",
-            "ClearInvalidScoresConfirmationScreen",
-            "ClearInvalidScoresResultScreen",
+            "InsightsScreen",
+            "ProfilesScreen",
+            "SettingsScreen",
+            "HelpScreen",
+            "ConfirmModal",
+            "GotoPageModal",
         ):
             assert expected in names, f"{expected} not discovered"
 

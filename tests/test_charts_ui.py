@@ -1,122 +1,153 @@
-import unittest
-from unittest.mock import MagicMock, patch
-import sys
-import os
+"""R-08 — InsightsScreen behaviour pilots (plan §4.5/§8.4).
 
-# Add current directory to path to allow importing local modules
-sys.path.append(os.getcwd())
+Replaces the mock-based ``AnalyticsScreen.render_charts`` flow test. The old
+screen carried the audit defects this file now guards against:
+  * the tab handler was named ``on_tabbed_content_tab_changed`` — Textual
+    8.2.8 dispatches ``TabActivated`` → ``on_tabbed_content_tab_activated``,
+    so the handler NEVER fired (dead since R-01);
+  * per-CPU trend tabs were created WITHOUT ids — ``TabbedContent.add_pane``
+    with no id raises ``ValueError('No Tab with id ...')`` out of
+    ``textual/widgets/_tabs.py`` as an unretrieved future exception (V9);
+  * the stats "cards" were hand-padded ASCII art (D17) — now real DataTables;
+  * sparklines used the OLDEST samples (A-06) — now the most recent N;
+  * trend indicators risked Rich markup that a style parser rejects (V19) —
+    now plain-text ▲/▼/─ glyphs.
+"""
 
-# Attempt to mock textual_plotext if it's not installed, 
-# to ensure the test can run in environments where dependencies might be missing
-# but we still want to test the logic flow.
-try:
-    import textual_plotext
-except ImportError:
-    mock_plotext = MagicMock()
-    sys.modules["textual_plotext"] = mock_plotext
-    # We also need to mock the PlotextPlot class specifically if it's imported directly
-    mock_plotext.PlotextPlot = MagicMock
+from __future__ import annotations
 
-# Now import the component to test
-from ui.screens.analytics import AnalyticsScreen
+from unittest.mock import MagicMock
 
-class TestChartsUI(unittest.TestCase):
-    def test_render_charts_flow(self):
+import pytest
+from textual.widgets import DataTable, Static
+from textual.widgets import TabbedContent as TC
+from textual.widgets import TabPane
+from textual_plotext import PlotextPlot
+
+from conftest import pause_until, pilot_app
+from ui.screens.analytics import InsightsScreen
+
+
+async def _loaded(pilot, screen):
+    await pause_until(pilot, lambda: screen._loaded)
+
+
+class TestTabStructure:
+    async def test_main_tabs_have_real_ids(self, nested_results_corpus):
+        async with pilot_app(screen=InsightsScreen()) as pilot:
+            screen = pilot.app.screen
+            await _loaded(pilot, screen)
+            tabs = screen.query_one("#insights_tabs", TC)
+            ids = {pane.id for pane in tabs.query(TabPane)}
+            assert {"tab-distribution", "tab-trend", "tab-stats"} <= ids
+
+    async def test_per_cpu_trend_panes_have_real_ids(self, nested_results_corpus):
+        """V9 class dead: every trend pane carries an id (add_pane ValueError)."""
+        async with pilot_app(screen=InsightsScreen()) as pilot:
+            screen = pilot.app.screen
+            await _loaded(pilot, screen)
+            trend_tabs = screen.query_one("#trend_tabs", TC)
+            panes = [p for p in trend_tabs.query(TabPane) if p.id]
+            ids = [p.id for p in panes]
+            assert "trend-all" in ids
+            # Nested corpus has 3 distinct CPU models -> 3 per-CPU panes.
+            cpu_panes = [i for i in ids if i.startswith("trend-cpu-")]
+            assert len(cpu_panes) == 3
+            assert all(i for i in ids), "a trend pane has no id"
+
+    async def test_tab_activation_handler_is_wired_to_tab_activated(
+        self, nested_results_corpus
+    ):
+        """The dead-handler defect, observed: activating a tab RUNS the render.
+
+        The old screen named its handler ``on_tabbed_content_tab_changed``;
+        Textual 8.2.8 dispatches ``TabActivated`` (posted from
+        ``Tabs.watch_active`` — even for programmatic changes), so the old
+        handler NEVER fired. This pilot activates a tab and asserts the
+        screen's render hook runs.
         """
-        Verify that AnalyticsScreen.render_charts passes correct data to PlotextPlot.
-        """
-        print("\n--- Testing AnalyticsScreen Chart Rendering Flow ---")
-        
-        # 1. Instantiate AnalyticsScreen
-        screen = AnalyticsScreen()
-        print("1. Instantiated AnalyticsScreen")
-        
-        # 2. Mock the query_one method to return mock plots
-        # We need two distinct mocks for the two plots to verify them independently
-        mock_cpu_plot = MagicMock()
-        mock_dist_plot = MagicMock()
-        
-        # Each plot has a .plt attribute (the plotext wrapper) which receives the plotting commands
-        mock_cpu_plt = MagicMock()
-        mock_cpu_plot.plt = mock_cpu_plt
-        
-        mock_dist_plt = MagicMock()
-        mock_dist_plot.plt = mock_dist_plt
-        
-        # Setup query_one side effect to return the correct mock based on the CSS selector
-        def query_one_side_effect(selector, type_hint=None):
-            if selector == "#cpu_avg_plot":
-                return mock_cpu_plot
-            elif selector == "#score_dist_plot":
-                return mock_dist_plot
-            raise ValueError(f"Unexpected selector: {selector}")
-            
-        screen.query_one = MagicMock(side_effect=query_one_side_effect)
-        print("2. Mocked query_one and PlotextPlot widgets")
-        
-        # 3. Inject sample data into AnalyticsScreen.all_scores
-        # The structure is representative of what wow_core produces
-        sample_data = [
-            {"system": {"processor_model": "CPU A"}, "ops_per_second": 100},
-            {"system": {"processor_model": "CPU B"}, "ops_per_second": 200},
-        ]
-        screen.all_scores = sample_data
-        print("3. Injected sample data into screen.all_scores")
-        
-        # 4. Patch the aggregation functions in ui.screens.analytics to return controlled data
-        # This isolates the test from wow_core logic and focuses on the UI data flow
-        with patch('ui.screens.analytics.aggregate_scores_by_cpu') as mock_agg, \
-             patch('ui.screens.analytics.get_score_distribution') as mock_dist_func:
-            
-            # Define return values for the helpers to verify they are passed to the plot
-            expected_cpus = ["CPU A", "CPU B"]
-            expected_scores = [100.0, 200.0]
-            mock_agg.return_value = (expected_cpus, expected_scores)
-            
-            expected_bins = ["0-100", "100-200"]
-            expected_counts = [5, 10]
-            mock_dist_func.return_value = (expected_bins, expected_counts)
-            
-            # 5. Call AnalyticsScreen.render_charts()
-            print("4. Calling render_charts()...")
-            screen.render_charts()
-            
-            # 6. Assert that plt.bar was called for both charts with correct data
-            
-            # --- CPU Plot Assertions ---
-            print("5. Verifying CPU Plot calls...")
-            # Check if clear_data was called
-            mock_cpu_plt.clear_data.assert_called_once()
-            
-            # Check if the correct data was passed to bar()
-            # We expect: plt.bar(["CPU A", "CPU B"], [100.0, 200.0])
-            mock_cpu_plt.bar.assert_called_with(expected_cpus, expected_scores)
-            print("   [PASS] CPU Plot received correct data")
-            
-            # Check titles/labels
-            mock_cpu_plt.title.assert_called_with("Average Score by CPU")
-            mock_cpu_plt.xlabel.assert_called_with("CPU Model")
-            
-            # --- Distribution Plot Assertions ---
-            print("6. Verifying Distribution Plot calls...")
-            # Check if clear_data was called
-            mock_dist_plt.clear_data.assert_called_once()
-            
-            # Check if the correct data was passed to bar()
-            # We expect: plt.bar(["0-100", "100-200"], [5, 10])
-            mock_dist_plt.bar.assert_called_with(expected_bins, expected_counts)
-            print("   [PASS] Distribution Plot received correct data")
-            
-            # Check titles/labels
-            mock_dist_plt.title.assert_called_with("Score Distribution")
-            mock_dist_plt.ylabel.assert_called_with("Count")
-            
-            # --- Refresh Assertions ---
-            mock_cpu_plot.refresh.assert_called_once()
-            mock_dist_plot.refresh.assert_called_once()
-            print("7. Verified widgets were refreshed")
-            
-        print("\nSUCCESS: Data flowed correctly from screen to charts.")
+        async with pilot_app(screen=InsightsScreen()) as pilot:
+            screen = pilot.app.screen
+            await _loaded(pilot, screen)
+            calls: list[str] = []
+            screen._render_stats = lambda: calls.append("stats")  # type: ignore[method-assign]
+            tabs = screen.query_one("#insights_tabs", TC)
+            tabs.active = "tab-stats"
+            await pilot.pause()
+            assert calls == ["stats"], (
+                "TabActivated did not reach the screen's render hook — the "
+                "dead-handler regression (on_..._tab_changed) is back"
+            )
 
-if __name__ == "__main__":
-    unittest.main()
+
+class TestChartDataFlow:
+    async def test_distribution_chart_receives_binned_data(
+        self, nested_results_corpus, monkeypatch
+    ):
+        """Data flows into the plot's plt — observed with a spy, not mocked away.
+
+        ``PlotextPlot.plt`` is a read-only property (runtime-verified), so the
+        spy replaces the property on the class for the duration of the test.
+        """
+        spy = MagicMock()
+        monkeypatch.setattr(PlotextPlot, "plt", property(lambda self: spy))
+
+        async with pilot_app(screen=InsightsScreen()) as pilot:
+            screen = pilot.app.screen
+            await _loaded(pilot, screen)
+            spy.reset_mock()
+            screen._render_distribution()
+            assert spy.clear_data.called
+            assert spy.bar.called, "distribution bar() never called"
+            bins, counts = spy.bar.call_args[0]
+            assert bins and counts
+            assert spy.title.called
+
+    async def test_stats_tables_are_real_datatables(self, nested_results_corpus):
+        """D17: summary cards are real tables, not hand-padded ASCII."""
+        async with pilot_app(screen=InsightsScreen()) as pilot:
+            screen = pilot.app.screen
+            await _loaded(pilot, screen)
+            dist = screen.query_one("#dist_stats_table", DataTable)
+            assert dist.row_count >= 5  # samples/mean/median/stddev/min-max/models
+            cpu_table = screen.query_one("#cpu_stats_table", DataTable)
+            keys = set(cpu_table.columns)
+            assert {"cpu", "samples", "mean", "stddev", "max"} <= keys
+            assert cpu_table.row_count == 3  # one row per CPU model
+
+
+class TestSparklines:
+    async def test_sparklines_use_recent_samples_with_glyphs(
+        self, nested_results_corpus
+    ):
+        """A-06: most-recent window; V19: plain-text glyphs, never markup."""
+        async with pilot_app(screen=InsightsScreen()) as pilot:
+            screen = pilot.app.screen
+            await _loaded(pilot, screen)
+            screen._render_stats()  # idempotent re-render on the UI thread
+            content = str(screen.query_one("#trend_sparklines", Static).content)
+            # AMD and APPLE have 2 runs each -> sparklines with a trend glyph;
+            # INTEL has 1 -> skipped (insufficient data), never a crash.
+            assert any(g in content for g in ("▲", "▼", "─")), (
+                "no plain-text trend glyph rendered"
+            )
+            assert "[dim]" not in content and "[bold" not in content and "[/" not in content
+
+
+class TestEmptyAndErrorStates:
+    async def test_empty_corpus_shows_honest_empty_state(self, tmp_path, monkeypatch):
+        import core.benchmark as benchmark
+        import core.results as results
+
+        empty = tmp_path / "empty_results"
+        empty.mkdir()
+        monkeypatch.setattr(benchmark, "BENCHMARK_DIR", str(empty))
+        monkeypatch.setattr(benchmark, "_cache", type(benchmark._cache)())
+        monkeypatch.setattr(results, "BENCHMARK_DIR", str(empty))
+
+        async with pilot_app(screen=InsightsScreen()) as pilot:
+            screen = pilot.app.screen
+            await _loaded(pilot, screen)
+            status = screen.query_one("#status_display", Static)
+            assert status.display is True
+            assert "NO RESULTS" in str(status.content)

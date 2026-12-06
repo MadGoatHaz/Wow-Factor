@@ -91,18 +91,39 @@ class TestAppInstantiation:
         assert WowFactorTUI.CSS_PATH == "styles.tcss"
 
     def test_app_has_all_required_screen_types(self):
-        """All 13 expected screens are registered in SCREENS dict."""
+        """The consolidated registry: 8 screens + 2 modals (plan §3.2).
+
+        R-04..R-13 merged 14 screens into this set; the old 13-key registry
+        (run_single/run_batch/view_best/view_all/analytics/trends_chart/
+        profile_selection/profile_creation/clear_invalid_confirm/
+        clear_invalid_result/loading_overlay) is gone.
+        """
         from ui.app import WowFactorTUI
 
         expected = {
-            "main_menu", "run_single_benchmark", "run_batch_benchmark",
-            "view_best_scores", "compare_cpu", "view_all_scores",
-            "clear_invalid_confirm", "clear_invalid_result",
-            "profile_selection", "profile_creation", "analytics", "trends_chart",
-            "loading_overlay",
+            "main_menu", "run", "scores", "compare", "insights",
+            "profiles", "settings", "help",   # 8 screens
+            "confirm", "goto",                # 2 modals
         }
-        assert expected.issubset(set(WowFactorTUI.SCREENS.keys()))
-        assert len(WowFactorTUI.SCREENS) == 13
+        assert set(WowFactorTUI.SCREENS.keys()) == expected
+        assert len(WowFactorTUI.SCREENS) == 10
+
+    def test_registry_values_are_screen_classes(self):
+        """Every registry value is a concrete Screen/ModalScreen subclass."""
+        from textual.screen import ModalScreen, Screen
+
+        from ui.app import WowFactorTUI
+
+        for key, cls in WowFactorTUI.SCREENS.items():
+            assert isinstance(cls, type), f"{key}: registry value is not a class"
+            assert issubclass(cls, (Screen, ModalScreen)), (
+                f"{key}: {cls.__name__} is not a Screen/ModalScreen"
+            )
+        modal_keys = {
+            key for key, cls in WowFactorTUI.SCREENS.items()
+            if issubclass(cls, ModalScreen)
+        }
+        assert modal_keys == {"confirm", "goto"}
 
     def test_app_has_navigation_manager(self):
         """App instance creates with a NavigationManager attached."""
@@ -115,7 +136,7 @@ class TestAppInstantiation:
 
 
 class TestScreenImport:
-    """Tests verifying all screen classes can be imported and instantiated."""
+    """Tests verifying all consolidated screen classes import + instantiate."""
 
     def test_main_menu_import_and_instantiate(self):
         """MainMenuScreen can be imported and instantiated."""
@@ -124,54 +145,69 @@ class TestScreenImport:
         screen = MainMenuScreen()
         assert screen is not None
 
-    def test_benchmark_screens_import_and_instantiate(self):
-        """Both benchmark screens can be imported and instantiated."""
-        from ui.screens.benchmark import RunSingleBenchmarkScreen, RunBatchBenchmarkScreen
+    def test_benchmark_screen_import_and_instantiate(self):
+        """The merged run screen (SINGLE|BATCH) instantiates."""
+        from ui.screens.benchmark import BenchmarkScreen
 
-        s1 = RunSingleBenchmarkScreen()
-        s2 = RunBatchBenchmarkScreen()
-        assert s1 is not None
-        assert s2 is not None
+        assert BenchmarkScreen() is not None
 
     def test_view_screens_import_and_instantiate(self):
-        """All view screens can be imported and instantiated."""
-        from ui.screens.views import ViewBestScoresScreen, CompareCPUScreen, ViewAllScoresScreen
+        """The views package carries only the repaired CompareCPUScreen."""
+        from ui.screens.views import CompareCPUScreen
 
-        s1 = ViewBestScoresScreen()
-        s2 = CompareCPUScreen()
-        s3 = ViewAllScoresScreen()
-        assert s1 is not None
-        assert s2 is not None
-        assert s3 is not None
+        assert CompareCPUScreen() is not None
 
-    def test_analytics_screens_import_and_instantiate(self):
-        """Analytics screens can be imported and instantiated."""
-        from ui.screens.analytics import AnalyticsScreen, TrendsChartScreen
+    def test_scores_screen_import_and_instantiate(self):
+        from ui.screens.scores import ScoresScreen
 
-        s1 = AnalyticsScreen()
-        s2 = TrendsChartScreen()
-        assert s1 is not None
-        assert s2 is not None
+        assert ScoresScreen() is not None
 
-    def test_loading_overlay_import_and_instantiate(self):
-        """LoadingOverlay can be imported and instantiated."""
-        from ui.screens.overlay import LoadingOverlay
+    def test_insights_screen_import_and_instantiate(self):
+        """The merged analytics+trends screen instantiates."""
+        from ui.screens.analytics import InsightsScreen
 
-        overlay = LoadingOverlay(message="test")
-        assert overlay is not None
-        assert overlay.message == "test"
+        assert InsightsScreen() is not None
 
-    def test_clear_invalid_screens_import_and_instantiate(self):
-        """ClearInvalid scores screens can be imported and instantiated."""
-        from ui.screens.confirmation import ClearInvalidScoresConfirmationScreen
-        from ui.screens.cleanup import ClearInvalidScoresResultScreen
+    def test_profiles_screen_import_and_instantiate(self):
+        from ui.screens.profiles import ProfilesScreen
 
-        s1 = ClearInvalidScoresConfirmationScreen(invalid_count=3)
-        s2 = ClearInvalidScoresResultScreen(deleted_count=2)
-        assert s1 is not None
-        assert s2 is not None
-        assert s1.invalid_count == 3
-        assert s2.deleted_count == 2
+        assert ProfilesScreen() is not None
+
+    def test_settings_and_help_import_and_instantiate(self):
+        from ui.screens.settings import SettingsScreen
+        from ui.screens.help import HelpScreen
+
+        assert SettingsScreen() is not None
+        assert HelpScreen() is not None
+
+    def test_modals_import_and_instantiate(self):
+        """ConfirmModal/GotoPageModal are ModalScreens with real contracts."""
+        from textual.screen import ModalScreen
+
+        from ui.screens.confirmation import ConfirmModal
+        from ui.screens.goto import GotoPageModal
+
+        modal = ConfirmModal(title="T", body="B", action="QUIT")
+        goto = GotoPageModal(total_pages=3)
+        assert isinstance(modal, ModalScreen)
+        assert isinstance(goto, ModalScreen)
+        assert modal._action == "QUIT"
+        assert goto._total_pages == 3
+
+    def test_deleted_screens_stay_deleted(self):
+        """C5: the consolidated-away screens must not come back."""
+        import importlib
+
+        for module_name in (
+            "ui.screens.overlay",
+            "ui.screens.cleanup",
+            "ui.screens.profile_selection",
+            "ui.screens.profile_creation",
+            "ui.screens.views.rendering",
+            "ui.screens.views.navigation",
+        ):
+            with pytest.raises(ModuleNotFoundError):
+                importlib.import_module(module_name)
 
 
 class TestNavigationInitialization:

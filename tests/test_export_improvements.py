@@ -1,110 +1,127 @@
-#!/usr/bin/env python3
+"""R-07/R-08 — export error surfacing + dead export code deletion (plan §6.2).
+
+The pre-revamp ``ExportMenuScreen`` wrapped every export in
+``try/except Exception: pass`` and wrote fixed-name files into the CWD
+(audit D2/D23). Both are deleted. These tests prove the replacements:
+  * a failing export surfaces the REAL error text through ``app.notify``
+    (severity error) and restores the button;
+  * the dead export surfaces stay deleted (no ``export_to_csv`` anywhere,
+    no ``ExportMenuScreen``, no ``DataExportMixin``);
+  * the Insights report export goes through ``AnalyticsExporter`` into
+    ``data/exports/`` — the hand-rolled ``json.dump``-to-CWD is gone.
 """
-Test script for verifying CSV export functionality through core exporters.
-Tests the consolidated export mechanism used by ViewBestScoresScreen and ExportMenuScreen.
-"""
 
-import os
-import sys
-import tempfile
-import csv
-from unittest.mock import patch, MagicMock
+from __future__ import annotations
 
-# Add the project root to Python path so we can import modules
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import importlib
 
-from ui.screens.views import ViewBestScoresScreen, CompareCPUScreen, ViewAllScoresScreen
-from ui.screens.views.rendering import ExportMenuScreen
+import pytest
+
+import core.exporters as exporters
+from conftest import pause_until, pilot_app, wowfactor_app
+from ui.screens.scores import ScoresScreen
+from textual.widgets import Button
 
 
-def test_csv_export_via_core_exporter():
-    """Test that CSV export works correctly using core CsvExporter."""
+class TestDeadExportCodeStaysDead:
+    """C5: the dead export surfaces must not come back for test-green."""
 
-    print("Testing CSV export via core CsvExporter...")
+    def test_export_menu_screen_module_is_deleted(self):
+        with pytest.raises(ModuleNotFoundError):
+            importlib.import_module("ui.screens.views.rendering")
 
-    original_cwd = os.getcwd()
-    # R-03 (audit C4): fixtures use the REAL nested shape via the factory —
-    # the old flat dicts encoded the buggy shape core never produced.
-    from factories import make_result_dict
+    def test_no_export_to_csv_anywhere_in_ui(self):
+        import pathlib
 
-    sample_data = [
-        make_result_dict(processor_model="Intel Core i7-9700K", platform="Linux",
-                         ops_per_second=123456789, num_threads=8,
-                         timestamp="2026-01-01 12:00:00"),
-        make_result_dict(processor_model="AMD Ryzen 7 5800X", platform="Linux",
-                         ops_per_second=987654321, num_threads=16,
-                         timestamp="2026-01-02 12:00:00"),
-    ]
+        ui_root = pathlib.Path(__file__).resolve().parents[1] / "ui"
+        offenders = [
+            p.name
+            for p in ui_root.rglob("*.py")
+            if "def export_to_csv" in p.read_text(encoding="utf-8")
+        ]
+        assert offenders == [], f"export_to_csv method survives in {offenders}"
 
-    try:
-        # Test ViewBestScoresScreen data flows through CsvExporter
-        print("\n1. Testing ViewBestScoresScreen CSV export via core:")
-        screen = ViewBestScoresScreen()
-        screen.current_data = sample_data
+    def test_app_has_no_data_export_mixin(self):
+        from ui.app import WowFactorTUI
 
-        with tempfile.TemporaryDirectory() as tmpdir:
-            os.chdir(tmpdir)
-            try:
-                from core.exporters import CsvExporter
-                CsvExporter.export(screen.current_data, "best_scores.csv")
-                assert os.path.exists("best_scores.csv"), "CSV file was not created"
-                with open("best_scores.csv") as f:
-                    reader = csv.reader(f)
-                    rows = list(reader)
-                    assert len(rows) >= 2, f"Expected at least 2 rows, got {len(rows)}"
-                print("   ViewBestScoresScreen CSV export test passed")
-            finally:
-                os.chdir(original_cwd)
+        assert not hasattr(WowFactorTUI, "export_data")
+        assert not hasattr(WowFactorTUI, "_write_json")
+        assert "DataExportMixin" not in dir(importlib.import_module("ui.app"))
 
-        # Test ExportMenuScreen CSV export
-        print("\n2. Testing ExportMenuScreen CSV export:")
-        menu = ExportMenuScreen(sample_data)
-        assert menu.data == sample_data
+    def test_no_json_import_in_ui_except_allowlisted_plumbing(self):
+        """The result-contract lint owns this rule; double-check the modules
+        that used to hand-roll exports are clean."""
+        import pathlib
 
-        with tempfile.TemporaryDirectory() as tmpdir:
-            os.chdir(tmpdir)
-            try:
-                from core.exporters import CsvExporter
-                CsvExporter.export(menu.data, "best_scores.csv")
-                assert os.path.exists("best_scores.csv"), "CSV file was not created"
-                print("   ExportMenuScreen CSV export test passed")
-            finally:
-                os.chdir(original_cwd)
-
-        # Test JSON export
-        print("\n3. Testing JSON export:")
-        with tempfile.TemporaryDirectory() as tmpdir:
-            os.chdir(tmpdir)
-            try:
-                from core.exporters import JsonExporter
-                JsonExporter.export(sample_data, "best_scores.json")
-                assert os.path.exists("best_scores.json"), "JSON file was not created"
-                import json
-                with open("best_scores.json") as f:
-                    data = json.load(f)
-                    assert isinstance(data, list) or isinstance(data, dict)
-                print("   JSON export test passed")
-            finally:
-                os.chdir(original_cwd)
-
-        print("\n All export tests passed!")
-    except Exception:
-        os.chdir(original_cwd)
-        raise
+        ui_root = pathlib.Path(__file__).resolve().parents[1] / "ui"
+        for rel in ("app.py", "screens/analytics.py"):
+            source = (ui_root / rel).read_text(encoding="utf-8")
+            assert "import json" not in source, (
+                f"{rel} hand-rolls JSON again — the R-07/R-08 rewiring regressed"
+            )
 
 
-def test_screen_has_no_export_to_csv():
-    """Verify screens no longer have standalone export_to_csv method (moved to ExportMenuScreen)."""
-    from ui.screens.views.rendering import ViewBestScoresScreen
+class TestExportFailureSurfaces:
+    async def test_failing_export_notifies_real_error_and_restores_button(
+        self, nested_results_corpus, tmp_path, monkeypatch
+    ):
+        monkeypatch.setattr(exporters, "EXPORT_DIR", str(tmp_path / "exports"))
 
-    screen = ViewBestScoresScreen()
-    # export_to_csv was removed; export is now handled by ExportMenuScreen
-    assert not hasattr(screen, 'export_to_csv'), \
-        "ViewBestScoresScreen should not have export_to_csv method anymore"
-    print("   Screen correctly lacks standalone export_to_csv method")
+        def boom(*args, **kwargs):
+            raise OSError("disk on fire (simulated)")
 
+        monkeypatch.setattr(exporters, "export_results", boom)
+        # The screen imported export_results by name — patch ITS binding too.
+        import ui.screens.scores as scores_module
 
-if __name__ == "__main__":
-    test_csv_export_via_core_exporter()
-    test_screen_has_no_export_to_csv()
-    print("\nAll tests passed successfully!")
+        monkeypatch.setattr(scores_module, "export_results", boom)
+
+        async with pilot_app(
+            app=wowfactor_app(), screen=ScoresScreen(), notifications=True
+        ) as pilot:
+            screen = pilot.app.screen
+            await pause_until(pilot, lambda: screen._loaded)
+            button = screen.query_one("#export_button", Button)
+            screen.action_export()
+            await pause_until(pilot, lambda: not button.disabled)
+            assert button.disabled is False
+            assert button.label == "Export"
+            from textual.widgets._toast import Toast
+
+            toasts = list(screen.app.screen.query(Toast))
+            assert toasts, "failed export produced no notification"
+            # Toast.render() pulls from the Notification (content/_renderable
+            # stay empty — runtime-verified in _toast.py).
+            rendered = " ".join(
+                str(t._notification.message) for t in toasts
+            )
+            assert "Export failed" in rendered and "disk on fire" in rendered, (
+                "the real error text must surface — not 'except: pass'"
+            )
+
+    async def test_insights_report_export_uses_analytics_exporter(
+        self, nested_results_corpus, tmp_path, monkeypatch
+    ):
+        """R-08: the hand-rolled json.dump-to-CWD is gone; reports land in
+        the export directory through AnalyticsExporter."""
+        import ui.screens.analytics as analytics_module
+
+        # The worker reads core.exporters.EXPORT_DIR at CALL time (function-
+        # level import) — patch the source module, not the screen module.
+        export_dir = tmp_path / "exports"
+        monkeypatch.setattr(exporters, "EXPORT_DIR", str(export_dir))
+
+        async with pilot_app(app=wowfactor_app(), screen=analytics_module.InsightsScreen()) as pilot:
+            screen = pilot.app.screen
+            await pause_until(pilot, lambda: screen._loaded)
+            button = screen.query_one("#export_report_btn", Button)
+            screen._handle_export_report(
+                type("Ev", (), {"stop": lambda self: None, "button": button})()
+            )
+            await pause_until(pilot, lambda: not button.disabled)
+            written = list(export_dir.glob("insights_report_*.json"))
+            assert len(written) == 1
+            import json as jsonlib
+
+            report = jsonlib.loads(written[0].read_text(encoding="utf-8"))
+            assert isinstance(report, dict) and report, "empty report written"
