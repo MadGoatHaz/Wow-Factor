@@ -16,6 +16,22 @@ class BenchmarkCancelledError(BenchmarkError):
     """Raised when a benchmark is cancelled by the user."""
     pass
 
+
+class BenchmarkSaveError(BenchmarkError):
+    """Raised when a completed run's result could NOT be persisted (D-02).
+
+    ``core.benchmark.save_benchmark_results`` used to swallow the write error,
+    log it, and return the computed record unchanged. The UI worker therefore
+    saw a perfectly good-looking result and rendered "✔ RUN COMPLETE / Score: N
+    ops/sec / Results file: ..." for a file that did not exist — and on a full
+    disk the corpus was left holding a TRUNCATED record (D-19).
+
+    Raising here is what makes the failure reach the user: the run screen's
+    ``_single_worker`` catches it and posts ``BenchmarkCompletion(failed=True)``,
+    which renders the ✘ RUN FAILED panel instead of a score.
+    """
+    pass
+
 class BenchmarkTimeoutError(BenchmarkError):
     """Raised when a benchmark exceeds its timeout."""
     pass

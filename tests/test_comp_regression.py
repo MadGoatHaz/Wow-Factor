@@ -15,6 +15,12 @@ import unittest
 project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, project_root)
 
+# FIX-D01 (DATA-INTEGRITY): the corpus directories are MODULE ATTRIBUTES now
+# anchored to the package root, so the suites below must point them at their own
+# temp corpus explicitly instead of relying on os.chdir (see setUp).
+from core import benchmark as _benchmark_module
+from core import results as _results_module
+
 from core.benchmark import (
     _get_all_valid_scores, get_best_score_per_machine, get_scores_for_cpu,
     cleanup_invalid_scores, format_large_number, _invalidate_all_cache, _cache
@@ -29,6 +35,21 @@ class TestRegressionComprehensive(unittest.TestCase):
         self.test_data_dir = tempfile.mkdtemp(prefix="wow_test_")
         self.original_dir = os.getcwd()
         os.chdir(self.test_data_dir)
+
+        # FIX-D01 (DATA-INTEGRITY): these suites used to let the WORKING
+        # DIRECTORY decide which corpus the readers saw — they chdir'd into a
+        # temp directory and created <cwd>/benchmark_results there, then called
+        # the core readers and expected THEIR data. That indirection is the
+        # defect itself (a corpus silently split by CWD), so the readers are now
+        # pointed at the temp corpus EXPLICITLY, exactly like every other corpus
+        # fixture in the suite. The chdir above is kept: it is harmless now that
+        # no data path resolves against it, and removing it would widen the
+        # diff for no behavioural gain.
+        self.corpus_dir = os.path.join(self.test_data_dir, "benchmark_results")
+        self._saved_benchmark_dir = _benchmark_module.BENCHMARK_DIR
+        self._saved_results_dir = _results_module.BENCHMARK_DIR
+        _benchmark_module.BENCHMARK_DIR = self.corpus_dir
+        _results_module.BENCHMARK_DIR = self.corpus_dir
 
         # Force clear cache
         try:
@@ -49,6 +70,9 @@ class TestRegressionComprehensive(unittest.TestCase):
 
     def tearDown(self):
         """Clean up test environment"""
+        # FIX-D01: restore the module attributes this suite repointed.
+        _benchmark_module.BENCHMARK_DIR = self._saved_benchmark_dir
+        _results_module.BENCHMARK_DIR = self._saved_results_dir
         os.chdir(self.original_dir)
         shutil.rmtree(self.test_data_dir, ignore_errors=True)
 
@@ -94,14 +118,14 @@ class TestRegressionComprehensive(unittest.TestCase):
     def test_cleanup_invalid_scores(self):
         """Test cleanup of invalid scores"""
         # Create invalid files
-        with open("benchmark_results/invalid1.json", 'w') as f:
+        with open(os.path.join(self.corpus_dir, "invalid1.json"), 'w') as f:
             f.write("{invalid json")
 
-        with open("benchmark_results/invalid2.json", 'w') as f:
+        with open(os.path.join(self.corpus_dir, "invalid2.json"), 'w') as f:
             json.dump({"incomplete": "data"}, f)
 
         # Create valid file
-        with open("benchmark_results/valid.json", 'w') as f:
+        with open(os.path.join(self.corpus_dir, "valid.json"), 'w') as f:
             json.dump({
                 "timestamp": "2025-11-20 10:00:00",
                 "duration_seconds": 15.0,
@@ -120,7 +144,7 @@ class TestRegressionComprehensive(unittest.TestCase):
         self.assertEqual(len(deleted), 2, "Should delete 2 invalid files")
 
         # Verify valid file still exists
-        self.assertTrue(os.path.exists("benchmark_results/valid.json"))
+        self.assertTrue(os.path.exists(os.path.join(self.corpus_dir, "valid.json")))
 
     def test_format_large_number(self):
         """Test number formatting function"""

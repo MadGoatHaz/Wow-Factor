@@ -13,6 +13,8 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
+from core.atomic_write import atomic_open
+
 logger = logging.getLogger(__name__)
 from core.schema import validate_config
 
@@ -163,9 +165,16 @@ class ConfigManager:
         return {}
 
     def save_settings(self) -> bool:
-        """Save current settings to configuration file."""
+        """Save current settings to configuration file.
+
+        FIX-D19 (DATA-INTEGRITY): written through :func:`atomic_open`, so a
+        crash / full disk / SIGKILL mid-write can no longer truncate
+        ``settings.json``. Reproduced before the fix: a valid
+        ``{"theme": "high-contrast"}`` store was reduced to ``{\\n `` and the
+        next start silently fell back to defaults — total preference loss.
+        """
         try:
-            with open(self.settings_file, "w") as f:
+            with atomic_open(self.settings_file, "w", encoding="utf-8") as f:
                 json.dump(self._settings, f, indent=2)
             logger.info("Saved settings to %s", self.settings_file)
             return True
@@ -184,10 +193,10 @@ class ConfigManager:
         return self.save_settings()
 
     def save_defaults(self) -> bool:
-        """Save current defaults to configuration file."""
+        """Save current defaults to configuration file (atomic — FIX-D19)."""
         try:
             data = {"defaults": self._defaults.to_dict()}
-            with open(self.defaults_file, "w") as f:
+            with atomic_open(self.defaults_file, "w", encoding="utf-8") as f:
                 json.dump(data, f, indent=2)
             logger.info("Saved defaults to %s", self.defaults_file)
             return True
@@ -231,7 +240,8 @@ class ConfigManager:
                 "profiles": {name: profile.to_dict()
                              for name, profile in self._profiles.items()}
             }
-            with open(self.profiles_file, "w") as f:
+            # FIX-D19 (DATA-INTEGRITY): atomic replace — see save_settings.
+            with atomic_open(self.profiles_file, "w", encoding="utf-8") as f:
                 json.dump(data, f, indent=2)
             logger.info("Saved %d profiles to %s",
                         len(self._profiles), self.profiles_file)

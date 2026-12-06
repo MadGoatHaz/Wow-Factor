@@ -8,6 +8,7 @@ import time
 import json
 import re
 import platform
+import uuid
 from typing import List, Dict, Any, Optional, Callable, Tuple, Union
 from collections import OrderedDict
 import multiprocessing
@@ -15,6 +16,10 @@ import math
 import threading
 import queue
 import warnings
+
+from core import paths
+from core.atomic_write import atomic_open
+from core.exceptions import BenchmarkSaveError
 
 # NOTE (R-16/C5): the former `from core.power import PowerPlanManager` import
 # was DEAD — nothing in the run path used it, and wiring a power plan into
@@ -27,9 +32,20 @@ import warnings
 logger = logging.getLogger(__name__)
 
 # Constants
-LOG_DIR = "logs"
-BENCHMARK_DIR = "benchmark_results"
-LOG_FILE = os.path.join(LOG_DIR, "wowfactor.log")
+# ---------------------------------------------------------------------------
+# FIX-D01 (DATA-INTEGRITY): every data path is anchored to the PACKAGE ROOT via
+# core.paths, NEVER to os.getcwd(). These were the literal strings
+# "logs" / "benchmark_results" / "logs/wowfactor.log", so launching the app
+# from any other directory silently split the corpus: `cd /tmp && .../wowfactor.py`
+# created /tmp/benchmark_results/ and showed "NO RESULTS YET" while the user's
+# 4056-file corpus sat untouched next to the code.
+#
+# They remain plain MODULE ATTRIBUTES on purpose — tests repoint them
+# (monkeypatch.setattr(benchmark, "BENCHMARK_DIR", tmp)) and the write-redirect
+# guard below still compares realpath(BENCHMARK_DIR). Only the DEFAULT moved.
+LOG_DIR = paths.log_dir()
+BENCHMARK_DIR = paths.corpus_dir()
+LOG_FILE = paths.log_file()
 WARMUP_DURATION = 5.0  # Seconds for warmup and frequency monitoring
 
 #: On-disk result schema version written by :func:`save_benchmark_results`.
@@ -354,6 +370,50 @@ def _get_all_valid_scores() -> List[Dict]:
     return scores
 
 
+#: Monotonic per-process counter used to make result filenames unique inside
+#: the same second (FIX-D20). Guarded by a lock because saves happen on the UI
+#: worker thread and, for a batch, back to back with cooldown 0.
+_result_filename_lock = threading.Lock()
+_result_filename_seq = 0
+
+
+def _next_result_filename(target_dir: str, moment: datetime.datetime) -> str:
+    """A unique, chronologically sortable corpus filename (FIX-D20).
+
+    Shape::
+
+        results_<YYYYmmdd>_<HHMMSS>_<pid>_<seq>.json
+
+    * the timestamp prefix is unchanged and fixed-width, so ``sorted()`` over
+      the directory is still chronological and the 4056 existing
+      ``results_<YYYYmmdd>_<HHMMSS>.json`` files interleave correctly with new
+      ones (nothing in the repo parses these filenames — every reader filters
+      on ``name.endswith(".json")``);
+    * ``pid`` separates concurrent processes, ``seq`` separates saves inside one
+      process, so two saves in the same second can no longer collide;
+    * a defensive ``os.path.exists`` check adds a uuid tail rather than ever
+      overwriting an existing record, whatever the cause (pid recycling, a
+      hand-placed file, a restored backup).
+
+    Args:
+        target_dir: corpus directory the record will be written to.
+        moment: the SAME ``datetime`` the record's ``timestamp`` field is
+            formatted from, so the file's sort order and the record's own
+            timestamp can never straddle a second boundary apart.
+    """
+    global _result_filename_seq
+    with _result_filename_lock:
+        _result_filename_seq += 1
+        seq = _result_filename_seq
+    stamp = moment.strftime("%Y%m%d_%H%M%S")
+    base = f"results_{stamp}_{os.getpid()}_{seq:06d}"
+    candidate = os.path.join(target_dir, f"{base}.json")
+    if os.path.exists(candidate):
+        candidate = os.path.join(
+            target_dir, f"{base}_{uuid.uuid4().hex}.json")
+    return candidate
+
+
 def save_benchmark_results(
     stats: Dict,
     duration: float,
@@ -377,6 +437,13 @@ def save_benchmark_results(
     Optional provenance keys are OMITTED (not written as ``null``) when not
     supplied, so a caller that passes only the historical three arguments
     produces a record ``core.results.parse_result`` still accepts.
+
+    RAISES :class:`core.exceptions.BenchmarkSaveError` when the record could
+    not be persisted (D-02). It used to log the error and return the computed
+    record ANYWAY, so the run screen rendered "✔ RUN COMPLETE / Score: N
+    ops/sec / Results file: ..." for a file that did not exist. Callers that
+    must not see an exception can catch it; the UI worker catches it and posts
+    ``BenchmarkCompletion(failed=True)``.
     """
     ops = stats.get('total_ops', 0)
     measured = duration if isinstance(duration, (int, float)) and not isinstance(duration, bool) else 0.0
@@ -388,9 +455,21 @@ def save_benchmark_results(
                 format_large_number(ops / measured) if measured > 0 else "0",
                 measured, num_threads)
     os.makedirs(target_dir, exist_ok=True)
-    timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    filename_ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-    json_filename = os.path.join(target_dir, f"results_{filename_ts}.json")
+    # ONE `now()` for both the record's timestamp and the filename stamp: the
+    # old code called it twice and the two could straddle a second boundary, so
+    # a file could sort BEFORE the record inside it.
+    moment = datetime.datetime.now()
+    timestamp = moment.strftime("%Y-%m-%d %H:%M:%S")
+    # FIX-D20 (DATA-INTEGRITY): the name used to be results_%Y%m%d_%H%M%S.json —
+    # ONE-SECOND resolution with no uniqueness component. Two saves inside the
+    # same second (a batch with cooldown 0, or two processes) produced the SAME
+    # path and the second silently REPLACED the first: measured with a frozen
+    # clock, three saves left ONE file holding only the last payload
+    # (work/scratch/dataintegrity/probe_d20_frozen.py). The suffix keeps the
+    # timestamp prefix fixed-width so names still sort chronologically, and
+    # still ends in ".json" so every reader's endswith(".json") filter — and the
+    # 4056 existing corpus files — keep working unchanged.
+    json_filename = _next_result_filename(target_dir, moment)
     cpu_model, cpu_freq, platform_name = get_cpu_info()
 
     # ---------------------------------------------------------------------
@@ -447,12 +526,34 @@ def save_benchmark_results(
         result_data["wall_time_seconds"] = round(float(wall_time_seconds), 4)
     if warmup_seconds is not None:
         result_data["warmup_seconds"] = round(float(warmup_seconds), 4)
+    # FIX-D19 + FIX-D02 (DATA-INTEGRITY).
+    #
+    # D-19: the write used to be ``open(path, "w")`` + ``json.dump`` — truncate
+    # first, write second. A crash / full disk / SIGKILL mid-dump left a
+    # TRUNCATED record in the corpus permanently (reproduced: a 10-byte
+    # fragment; work/scratch/dataintegrity/probe_dataintegrity_before.py P3).
+    # ``atomic_open`` writes to a temp file in the SAME directory and renames,
+    # so the corpus only ever gains COMPLETE records.
+    #
+    # D-02: the ``except`` used to log and fall through, returning the computed
+    # record as if the save had worked — the run screen then printed
+    # "✔ RUN COMPLETE / Score: N ops/sec / Results file: <path that does not
+    # exist>". The error is now raised as BenchmarkSaveError so the worker
+    # propagates ``failed=True`` and the user sees ✘ RUN FAILED, not a score.
     try:
-        with open(json_filename, 'w') as f:
+        with atomic_open(json_filename, 'w', encoding='utf-8') as f:
             json.dump(result_data, f, indent=4)
-        logger.info("Benchmark JSON results saved to '%s'", json_filename)
-    except Exception as e:
-        logger.error("Failed to save benchmark JSON results: %s", e)
+    except Exception as exc:
+        logger.error("Failed to save benchmark JSON results to '%s': %s",
+                     json_filename, exc)
+        raise BenchmarkSaveError(
+            f"the benchmark finished but its result could NOT be saved to "
+            f"{json_filename} ({type(exc).__name__}: {exc}). "
+            f"NO results were recorded for this run."
+        ) from exc
+    logger.info("Benchmark JSON results saved to '%s'", json_filename)
+    # Cache invalidation only on success: a failed save wrote nothing, so the
+    # cached aggregates are still correct.
     _invalidate_for_cpu(cpu_model)
     _cleanup_expired_cache()
     return result_data

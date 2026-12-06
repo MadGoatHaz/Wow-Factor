@@ -16,12 +16,19 @@ import logging.handlers
 import os
 from typing import Union
 
+from core import paths
+
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
 
-LOG_DIR = "logs"
-DEFAULT_LOG_FILE = os.path.join(LOG_DIR, "wowfactor.log")
+# FIX-D01 (DATA-INTEGRITY): these were the CWD-relative literals "logs" and
+# "logs/wowfactor.log". Launched from any other directory they created
+# <cwd>/logs/wowfactor.log, so the user's log history appeared to vanish and a
+# second log file accumulated wherever they happened to be standing. Anchored
+# to the PACKAGE ROOT now; still overridable per call via ``log_file``.
+LOG_DIR = paths.log_dir()
+DEFAULT_LOG_FILE = paths.log_file()
 MAX_BYTES = 10 * 1024 * 1024  # 10 MB
 BACKUP_COUNT = 5              # keep 5 rotated files
 LOG_FORMAT = "[%(asctime)s] %(levelname)s %(name)s: %(message)s"

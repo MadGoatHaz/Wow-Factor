@@ -59,12 +59,28 @@ class BatchBenchmarkProgress(Message):
 
 
 class BatchBenchmarkCompletion(Message):
-    """Message for when the entire batch benchmark worker completes."""
-    def __init__(self, results: list, total_batch_runs: int, interrupted: bool = False):
+    """Message for when the entire batch benchmark worker completes.
+
+    Args:
+        results: the per-run records that completed.
+        total_batch_runs: how many runs were requested.
+        interrupted: True when the cooperative stop event ended the batch
+            (the user asked for it to stop).
+        failed: True when the batch ABORTED on an error — including a result
+            that could not be saved (D-02). Before this flag existed an aborted
+            batch was reported as ``interrupted``, i.e. the screen told the user
+            "Stopped" when nothing had stopped it.
+        detail: human-readable reason for the abort (empty unless ``failed``).
+    """
+    def __init__(self, results: list, total_batch_runs: int,
+                 interrupted: bool = False, failed: bool = False,
+                 detail: str = ""):
         super().__init__()
         self.results = results
         self.total_batch_runs = total_batch_runs
         self.interrupted = interrupted
+        self.failed = failed
+        self.detail = detail
 
 
 class CooldownMessage(Message):

@@ -8,12 +8,18 @@ import os
 from datetime import datetime, timezone
 from typing import List, Dict, Any, Tuple
 
+from core import paths
+from core.atomic_write import atomic_open
 from core.results import schema_version_of
 
 logger = logging.getLogger(__name__)
 
 #: R-07 (plan §6.2): exports ALWAYS go here — never the CWD. Created on demand.
-EXPORT_DIR = os.path.join("data", "exports")
+#: FIX-D01 (DATA-INTEGRITY): anchored to the PACKAGE ROOT, not ``os.getcwd()`` —
+#: an export launched from a foreign directory used to scatter artefacts across
+#: the filesystem and leave the user hunting for them. Still a plain module
+#: attribute so tests can repoint ``EXPORT_DIR`` (read at CALL time).
+EXPORT_DIR = paths.export_dir()
 
 #: R-07: the four formats the old docstrings promised but the UI never exposed.
 EXPORT_FORMATS: Tuple[str, ...] = ("csv", "json", "xml", "yaml")
@@ -86,7 +92,9 @@ class XmlExporter:
         metadata = _build_metadata('WowFactor Benchmark', len(sorted_scores))
         logger.info("Exporting %d scores to XML: %s", len(sorted_scores), filepath)
         try:
-            with open(filepath, 'w', encoding='utf-8') as f:
+            # FIX-D19: atomic replace — a crash mid-write can no longer leave a
+            # half-written XML document at the destination.
+            with atomic_open(filepath, 'w', encoding='utf-8') as f:
                 f.write('<?xml version="1.0" encoding="UTF-8"?>\n')
                 ts = XmlExporter._escape_xml(metadata['export_timestamp'])
                 src = XmlExporter._escape_xml(metadata['source'])
@@ -148,7 +156,8 @@ class YamlExporter:
         metadata = _build_metadata('WowFactor Benchmark', len(sorted_scores))
         logger.info("Exporting %d scores to YAML: %s", len(sorted_scores), filepath)
         try:
-            with open(filepath, 'w', encoding='utf-8') as f:
+            # FIX-D19: atomic replace (see XmlExporter.export).
+            with atomic_open(filepath, 'w', encoding='utf-8') as f:
                 # Metadata document
                 f.write('# Benchmark Export Metadata\n')
                 f.write(f'# export_timestamp: {metadata["export_timestamp"]}\n')
@@ -194,7 +203,8 @@ class CsvExporter:
         metadata = _build_metadata('WowFactor Benchmark', len(sorted_scores))
         logger.info("Exporting %d scores to CSV: %s", len(sorted_scores), filepath)
         try:
-            with open(filepath, 'w', encoding='utf-8', newline='') as f:
+            # FIX-D19: atomic replace (see XmlExporter.export).
+            with atomic_open(filepath, 'w', encoding='utf-8', newline='') as f:
                 # Metadata comment row at top
                 f.write(
                     f'# export_timestamp={metadata["export_timestamp"]}, '
@@ -251,7 +261,8 @@ class JsonExporter:
                 'metadata': metadata,
                 'benchmarks': sorted_scores
             }
-            with open(filepath, 'w', encoding='utf-8') as f:
+            # FIX-D19: atomic replace (see XmlExporter.export).
+            with atomic_open(filepath, 'w', encoding='utf-8') as f:
                 json.dump(output, f, indent=2)
         except IOError as e:
             logger.error("JSON export failed for %s: %s", filepath, e)
@@ -260,7 +271,12 @@ class JsonExporter:
 
 
 class AnalyticsExporter:
-    """Exports analytics summary reports in JSON format."""
+    """Exports analytics summary reports in JSON format.
+
+    Every method below writes through :func:`core.atomic_write.atomic_open`
+    (FIX-D19): a crash or full disk mid-write leaves the previous artefact
+    intact instead of a truncated file at the destination.
+    """
 
     @staticmethod
     def export_analytics_report(
@@ -275,7 +291,7 @@ class AnalyticsExporter:
                 'metadata': metadata,
                 **analytics_data
             }
-            with open(filepath, 'w', encoding='utf-8') as f:
+            with atomic_open(filepath, 'w', encoding='utf-8') as f:
                 json.dump(output, f, indent=2)
             logger.info("Analytics JSON export complete: %s", filepath)
         except IOError as e:
@@ -299,7 +315,7 @@ class AnalyticsExporter:
         logger.info("Exporting stats for %d CPUs to CSV: %s",
                     len(sorted_models), filepath)
         try:
-            with open(filepath, 'w', encoding='utf-8', newline='') as f:
+            with atomic_open(filepath, 'w', encoding='utf-8', newline='') as f:
                 f.write(
                     f'# export_timestamp={metadata["export_timestamp"]}, '
                     f'source={metadata["source"]}, '
@@ -343,7 +359,7 @@ class AnalyticsExporter:
         logger.info("Exporting trend data for %d entities to CSV: %s",
                     len(trends), filepath)
         try:
-            with open(filepath, 'w', encoding='utf-8', newline='') as f:
+            with atomic_open(filepath, 'w', encoding='utf-8', newline='') as f:
                 f.write(
                     f'# export_timestamp={metadata["export_timestamp"]}, '
                     f'source={metadata["source"]}, '
@@ -384,7 +400,7 @@ class AnalyticsExporter:
                 'metadata': metadata,
                 **comparison_data
             }
-            with open(filepath, 'w', encoding='utf-8') as f:
+            with atomic_open(filepath, 'w', encoding='utf-8') as f:
                 json.dump(output, f, indent=2)
             logger.info("Comparison JSON export complete: %s", filepath)
         except IOError as e:
@@ -408,7 +424,7 @@ class AnalyticsExporter:
         logger.info("Exporting %d rankings to CSV: %s",
                     len(sorted_rankings), filepath)
         try:
-            with open(filepath, 'w', encoding='utf-8', newline='') as f:
+            with atomic_open(filepath, 'w', encoding='utf-8', newline='') as f:
                 f.write(
                     f'# export_timestamp={metadata["export_timestamp"]}, '
                     f'source={metadata["source"]}, '
@@ -452,7 +468,7 @@ class AnalyticsExporter:
         logger.info("Exporting %d outliers to CSV: %s",
                     len(sorted_outliers), filepath)
         try:
-            with open(filepath, 'w', encoding='utf-8', newline='') as f:
+            with atomic_open(filepath, 'w', encoding='utf-8', newline='') as f:
                 f.write(
                     f'# export_timestamp={metadata["export_timestamp"]}, '
                     f'source={metadata["source"]}, '
@@ -489,7 +505,7 @@ class AnalyticsExporter:
         export_timestamp = datetime.now(timezone.utc).isoformat()
         logger.info("Exporting summary text report: %s", filepath)
         try:
-            with open(filepath, 'w', encoding='utf-8') as f:
+            with atomic_open(filepath, 'w', encoding='utf-8') as f:
                 f.write('=' * 60 + '\n')
                 f.write('WOWFACTOR BENCHMARK ANALYTICS SUMMARY REPORT\n')
                 f.write('=' * 60 + '\n\n')

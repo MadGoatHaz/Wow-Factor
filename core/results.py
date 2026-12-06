@@ -67,8 +67,15 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Iterable, Mapping
 
-#: Default results directory (resolved at CALL time so tests can repoint it).
-BENCHMARK_DIR = "benchmark_results"
+from core import paths
+
+#: Default results directory. FIX-D01 (DATA-INTEGRITY): anchored to the
+#: PACKAGE ROOT via core.paths, not to ``os.getcwd()`` — launching the app from
+#: another directory used to make every reader look at an empty
+#: ``<cwd>/benchmark_results`` and report "NO RESULTS YET" while the user's real
+#: corpus sat next to the code. Still a plain module attribute so tests can
+#: repoint it (``monkeypatch.setattr(results, "BENCHMARK_DIR", tmp)``).
+BENCHMARK_DIR = paths.corpus_dir()
 
 #: Timestamp format written by ``core.benchmark.save_benchmark_results``.
 TIMESTAMP_FORMAT = "%Y-%m-%d %H:%M:%S"

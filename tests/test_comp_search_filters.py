@@ -15,6 +15,12 @@ import unittest
 project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, project_root)
 
+# FIX-D01 (DATA-INTEGRITY): the corpus directories are MODULE ATTRIBUTES now
+# anchored to the package root, so the suites below must point them at their own
+# temp corpus explicitly instead of relying on os.chdir (see setUp).
+from core import benchmark as _benchmark_module
+from core import results as _results_module
+
 from core.benchmark import (
     _get_all_valid_scores, parse_date, apply_all_filters,
     get_unique_platforms, _invalidate_all_cache, _cache
@@ -29,6 +35,21 @@ class TestSearchFiltersComprehensive(unittest.TestCase):
         self.test_data_dir = tempfile.mkdtemp(prefix="wow_test_")
         self.original_dir = os.getcwd()
         os.chdir(self.test_data_dir)
+
+        # FIX-D01 (DATA-INTEGRITY): these suites used to let the WORKING
+        # DIRECTORY decide which corpus the readers saw — they chdir'd into a
+        # temp directory and created <cwd>/benchmark_results there, then called
+        # the core readers and expected THEIR data. That indirection is the
+        # defect itself (a corpus silently split by CWD), so the readers are now
+        # pointed at the temp corpus EXPLICITLY, exactly like every other corpus
+        # fixture in the suite. The chdir above is kept: it is harmless now that
+        # no data path resolves against it, and removing it would widen the
+        # diff for no behavioural gain.
+        self.corpus_dir = os.path.join(self.test_data_dir, "benchmark_results")
+        self._saved_benchmark_dir = _benchmark_module.BENCHMARK_DIR
+        self._saved_results_dir = _results_module.BENCHMARK_DIR
+        _benchmark_module.BENCHMARK_DIR = self.corpus_dir
+        _results_module.BENCHMARK_DIR = self.corpus_dir
 
         # Invalidate cache
         try:
@@ -48,6 +69,9 @@ class TestSearchFiltersComprehensive(unittest.TestCase):
 
     def tearDown(self):
         """Clean up test environment"""
+        # FIX-D01: restore the module attributes this suite repointed.
+        _benchmark_module.BENCHMARK_DIR = self._saved_benchmark_dir
+        _results_module.BENCHMARK_DIR = self._saved_results_dir
         os.chdir(self.original_dir)
         shutil.rmtree(self.test_data_dir, ignore_errors=True)
 

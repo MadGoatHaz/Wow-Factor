@@ -55,6 +55,7 @@ from textual.widgets import (
 
 from core.benchmark import execute_single_benchmark_run, format_large_number
 from core.capabilities import capability_summary
+from core.exceptions import BenchmarkSaveError
 from core.results import parse_result, schema_version_label
 from core.validation import Validation
 
@@ -418,16 +419,23 @@ class BenchmarkScreen(BaseScreen):
                 f"Benchmark worker failed unexpectedly: {type(exc).__name__}: {exc}"
             )
             logging.error(error_msg, exc_info=True)
-            cause = exc.__cause__
-            if cause is not None:
-                friendly = (
-                    f"Benchmark failed due to {type(cause).__name__}: {cause}"
-                )
+            # D-02: a save failure already carries the whole story ("the
+            # benchmark finished but its result could NOT be saved ... NO
+            # results were recorded"), and the generic cause-chain wording would
+            # bury it under "OSError: [Errno 28]". Use it verbatim.
+            if isinstance(exc, BenchmarkSaveError):
+                friendly = str(exc)
             else:
-                friendly = (
-                    "Benchmark worker encountered an unexpected error. "
-                    "Check the logs for details."
-                )
+                cause = exc.__cause__
+                if cause is not None:
+                    friendly = (
+                        f"Benchmark failed due to {type(cause).__name__}: {cause}"
+                    )
+                else:
+                    friendly = (
+                        "Benchmark worker encountered an unexpected error. "
+                        "Check the logs for details."
+                    )
             self.post_message(
                 BenchmarkCompletion(
                     {"error": str(exc), "message": friendly,
@@ -503,9 +511,19 @@ class BenchmarkScreen(BaseScreen):
                 "Batch benchmark worker failed during run %d: %s: %s",
                 i, type(exc).__name__, exc, exc_info=True,
             )
+            # D-02: an aborted batch is a FAILURE, not an interrupt. It used to
+            # post interrupted=True, so the screen told the user "Stopped after
+            # N/M runs" when nobody stopped anything — and a run whose result
+            # could not be saved looked like a normal stop.
+            detail = (
+                str(exc) if isinstance(exc, BenchmarkSaveError)
+                else f"{type(exc).__name__}: {exc}"
+            )
             self.post_message(
-                BatchBenchmarkCompletion(all_results, num_batch_runs,
-                                         interrupted=True)
+                BatchBenchmarkCompletion(
+                    all_results, num_batch_runs,
+                    interrupted=False, failed=True, detail=detail,
+                )
             )
             return
 
@@ -691,6 +709,26 @@ class BenchmarkScreen(BaseScreen):
                 "AVG", format_large_number(avg_ops), "—", "—"
             )
         table.display = True
+
+        if getattr(message, "failed", False):
+            # D-02: an aborted batch must read as a FAILURE. It used to arrive
+            # as interrupted=True and render "Stopped after N/M runs", i.e. the
+            # screen claimed the user had stopped a batch that crashed — and a
+            # run whose result could not be saved was indistinguishable from a
+            # clean stop. The runs that DID complete are still tabled above.
+            detail = getattr(message, "detail", "") or "the batch aborted"
+            status.update(f"✘ BATCH FAILED after {len(results)} of "
+                          f"{message.total_batch_runs} runs.")
+            self._show_inline_error(
+                "error_panel", f"✘ BATCH FAILED — {detail}"
+            )
+            self.query_one("#run_again_btn", Button).display = True
+            self.app.notify(
+                f"Batch failed after {len(results)} of "
+                f"{message.total_batch_runs} runs: {detail}",
+                severity="error", timeout=10,
+            )
+            return
 
         if message.interrupted:
             status.update(

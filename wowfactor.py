@@ -11,7 +11,14 @@ VERSION = "1.1.1"
 
 VENV_DIR = ".venv"
 REQUIREMENTS_FILE = "requirements.txt"
-LOG_DIR = "logs"
+# FIX-D01 (DATA-INTEGRITY): the launcher's log was the CWD-relative "logs/" —
+# `cd /tmp && .../wowfactor.py` appended to /tmp/logs/wowfactor.log instead of
+# the project's log, so launch failures looked like they had no history. This
+# module runs BEFORE sys.path is configured, so core.paths cannot be imported
+# here; the root is derived from __file__ the same way (and matches
+# core.paths.PROJECT_ROOT, which the in-venv process uses).
+PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
+LOG_DIR = os.path.join(PROJECT_ROOT, "logs")
 LOG_FILE = os.path.join(LOG_DIR, "wowfactor.log")
 # D18 fix (R-16): the textual pin MATCHES what the app verifies — ui/app.py
 # warns unless the installed version starts with "8.". The old ">=0.60.0"
