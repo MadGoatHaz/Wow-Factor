@@ -22,6 +22,21 @@ from .base_screen import BaseScreen
 _validation = Validation()
 
 
+def _set_progress_eta_visibility(progress_bar: ProgressBar, visible: bool) -> None:
+    """Show or hide a ProgressBar's ETA label.
+
+    Textual consumes ``show_eta`` only while ``compose()`` runs, so assigning the
+    attribute after mount does not change the rendered DOM. To honor the
+    visible/hidden ETA intent we toggle the ``#eta`` sub-widget directly.
+    """
+    progress_bar.show_eta = visible
+    try:
+        progress_bar.query_one("#eta").display = visible
+    except Exception:
+        # ETA label was not composed (show_eta=False at mount): nothing to toggle.
+        pass
+
+
 class RunSingleBenchmarkScreen(BaseScreen):
     BINDINGS = [
         ("b", "go_back", "Back to Main Menu"),
@@ -121,11 +136,13 @@ class RunSingleBenchmarkScreen(BaseScreen):
         # Set progress bar mode: indeterminate for infinite, time-based for finite
         pb = self.query_one("#benchmark_progress", ProgressBar)
         if is_infinite:
-            pb.update(total=1, completed=0)  # Indeterminate: no ETA
-            pb.show_eta = False
+            # Indeterminate bar: total=None renders the animated bar with no ETA.
+            pb.update(total=None)
+            _set_progress_eta_visibility(pb, visible=False)
         else:
-            pb.update(total=duration, completed=0)
-            pb.show_eta = True
+            # Determinate bar: total=duration gives a real percentage and ETA.
+            pb.update(total=duration, progress=0)
+            _set_progress_eta_visibility(pb, visible=True)
 
         self.benchmark_worker = self.run_worker(
             lambda: self._benchmark_worker_function(duration, is_infinite, num_threads),
@@ -183,14 +200,14 @@ class RunSingleBenchmarkScreen(BaseScreen):
         try:
             pb = self.query_one("#benchmark_progress", ProgressBar)
             if getattr(self, '_benchmark_is_infinite', False):
-                # Indeterminate: just animate with no ETA
-                pb.show_eta = False
+                # Indeterminate: animate with no ETA
+                _set_progress_eta_visibility(pb, visible=False)
             else:
                 # Time-based progress using elapsed vs total duration
                 duration = getattr(self, '_benchmark_duration', 0)
                 if duration > 0:
-                    pb.update(total=duration, completed=min(message.elapsed_time, duration))
-                    pb.show_eta = True
+                    pb.update(total=duration, progress=min(message.elapsed_time, duration))
+                    _set_progress_eta_visibility(pb, visible=True)
             pb.display = True
         except Exception:
             pass
@@ -374,8 +391,8 @@ class RunBatchBenchmarkScreen(BaseScreen):
         self.query_one("#batch_number_display", Static).update(f"Current Batch: Starting {num_batch_runs} runs...")
         self.query_one("#progress_display", Static).update("Progress: Initializing...")
         pb = self.query_one("#batch_progress", ProgressBar)
-        pb.update(total=num_batch_runs, completed=0)
-        pb.show_eta = True
+        pb.update(total=num_batch_runs, progress=0)
+        _set_progress_eta_visibility(pb, visible=True)
         pb.display = True
 
         self.batch_worker_instance = self.run_worker(
@@ -464,7 +481,7 @@ class RunBatchBenchmarkScreen(BaseScreen):
         try:
             pb = self.query_one("#batch_progress", ProgressBar)
             total_runs = getattr(self, '_total_batch_runs', message.total_batch_runs)
-            pb.update(total=total_runs, completed=message.batch_run_number - 1)
+            pb.update(total=total_runs, progress=message.batch_run_number - 1)
             pb.display = True
         except Exception:
             pass

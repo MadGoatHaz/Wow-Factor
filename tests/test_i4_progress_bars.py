@@ -262,3 +262,71 @@ class TestI4ModuleLevelChecks:
             assert RunBatchBenchmarkScreen is not None
         except ImportError as e:
             pytest.fail(f"Failed to import benchmark screens: {e}")
+
+
+class TestI4ProgressBarRuntimeSmoke:
+    """Headless regression: ProgressBar.update() must use the installed API.
+
+    Guards against the Textual 8.x crash where ``update()`` accepts
+    ``total``/``progress``/``advance`` but NOT ``completed``. Exercises the
+    determinate (finite) and indeterminate (infinite) paths on both benchmark
+    screens without launching a real benchmark worker.
+    """
+
+    async def test_single_screen_progress_paths_do_not_raise(self):
+        """Determinate + indeterminate ProgressBar paths must not raise TypeError."""
+        from textual.app import App
+        from textual.widgets import ProgressBar
+        from ui.screens.benchmark import RunSingleBenchmarkScreen, _set_progress_eta_visibility
+
+        class TestApp(App):
+            CSS_PATH = None
+
+        async with TestApp().run_test() as pilot:
+            pilot.app.push_screen(RunSingleBenchmarkScreen())
+            await pilot.pause()
+            pb = pilot.app.screen.query_one("#benchmark_progress", ProgressBar)
+
+            # Determinate path (finite duration) -- the line that used to crash.
+            pb.update(total=15, progress=0)
+            _set_progress_eta_visibility(pb, visible=True)
+            pb.update(total=15, progress=7.5)
+            assert pb.percentage == 0.5
+
+            # Indeterminate path (infinite duration): total=None, ETA hidden.
+            pb.update(total=None)
+            _set_progress_eta_visibility(pb, visible=False)
+            assert pb.percentage is None
+
+    async def test_batch_screen_progress_path_does_not_raise(self):
+        """Batch determinate ProgressBar path must not raise TypeError."""
+        from textual.app import App
+        from textual.widgets import ProgressBar
+        from ui.screens.benchmark import RunBatchBenchmarkScreen, _set_progress_eta_visibility
+
+        class TestApp(App):
+            CSS_PATH = None
+
+        async with TestApp().run_test() as pilot:
+            pilot.app.push_screen(RunBatchBenchmarkScreen())
+            await pilot.pause()
+            pb = pilot.app.screen.query_one("#batch_progress", ProgressBar)
+            pb.update(total=5, progress=0)
+            _set_progress_eta_visibility(pb, visible=True)
+            pb.update(total=5, progress=2)
+            assert pb.percentage == 0.4
+
+    async def test_update_rejects_completed_kwarg(self):
+        """Installed API rejects 'completed'; 'progress' is the valid kwarg."""
+        from textual.widgets import ProgressBar
+
+        pb = ProgressBar()
+        try:
+            pb.update(total=10, completed=0)
+        except TypeError:
+            pass
+        else:
+            pytest.fail("ProgressBar.update() unexpectedly accepted 'completed'")
+        # The replacement kwarg is accepted.
+        pb.update(total=10, progress=4)
+        assert pb.percentage == 0.4
