@@ -1,3 +1,10 @@
+> **HISTORICAL RECORD** (banner added by the 2026-12-06 documentation audit).
+> This bug-fix log describes the pre-rebuild UI (`ui/components.py`,
+> `ViewBestScoresScreen`, `ViewAllScoresScreen`). Those files and screens were
+> deleted or merged in the December 2026 rebuild; the fixes it documents are
+> long superseded. Kept unmodified as a record. Current state: see
+> [README.md](../README.md).
+
 # Bug Fix Summary - Complete UI Components Stabilization
 
 ## Issues Resolved

@@ -1,3 +1,10 @@
+> **HISTORICAL RECORD** (banner added by the 2026-12-06 documentation audit).
+> This summary describes the July 2026 threading rework (`wow_core.py`,
+> `ui/components.py`, `RunSingleBenchmarkScreen`). Those files and screens no
+> longer exist — the December 2026 rebuild replaced them with `core/`,
+> `core/results.py`, and a consolidated Run screen. Kept unmodified as a
+> record. Current state: see [README.md](../README.md).
+
 # WOW Factor TUI - Implementation Summary
 
 ## Overview

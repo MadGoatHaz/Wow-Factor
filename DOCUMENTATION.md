@@ -1,3 +1,13 @@
+> **HISTORICAL RECORD — SUPERSEDED by [README.md](README.md)** (banner added by
+> the 2026-12-06 documentation audit). This document describes the pre-rebuild
+> architecture: `wow_core.py` and `launcher.py` (gone), `ui/components.py`
+> (gone), a multiprocessing engine (replaced by threads in July 2026), "six
+> main menu options" (now eight buttons over 8 screens + 2 modals), and
+> "JSON export: not implemented" (all four export formats now ship). Its
+> "Future Enhancement Plan" is largely obsolete — most items either shipped in
+> the December 2026 rebuild or were consciously descoped. Kept unmodified as a
+> record. The authoritative current documentation is README.md.
+
 # WOW Factor TUI Documentation
 
 ## Overview

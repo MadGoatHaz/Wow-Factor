@@ -1,3 +1,10 @@
+> **HISTORICAL RECORD** (banner added by the 2026-12-06 documentation audit).
+> This is the session log of the 2026-04-30 professionalization cycle (the
+> "212 passed" suite it reports has since grown to ~1,545 tests, and the files
+> it lists — `ui/components.py`, `wow_core.py` — no longer exist). Kept
+> unmodified as a record. Current state: see [README.md](README.md) and
+> [docs/CHANGELOG.md](docs/CHANGELOG.md).
+
 # WowFactor - Session Master Log
 
 **Date:** 2026-04-30

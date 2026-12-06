@@ -1,3 +1,10 @@
+> **SUPERSEDED — HISTORICAL RECORD** (banner added by the 2026-12-06 documentation
+> audit). The chunk table below is from the July 2026 cycle and predates the
+> December 2026 UI rebuild and defect-fix campaign on `feature/arcade-theme`;
+> the architecture and test counts it describe no longer exist. It is kept
+> unmodified as a record of the planning history. Current state: see
+> [README.md](../README.md).
+
 # WowFactor — Chunk Status Report
 
 Generated: 2026-07-18

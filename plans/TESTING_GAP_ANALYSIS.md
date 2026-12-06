@@ -1,3 +1,10 @@
+> **SUPERSEDED — HISTORICAL RECORD** (banner added by the 2026-12-06 documentation
+> audit). This analysis predates the December 2026 UI rebuild and defect-fix
+> campaign on `feature/arcade-theme`; the test suite it describes (313 tests,
+> mock-heavy) has been replaced (now ~1,545 tests, behavior-pilot-based). It is
+> kept unmodified as a record of the planning history. Current state: see
+> [README.md](../README.md) and [docs/TESTS_README.md](../docs/TESTS_README.md).
+
 # Testing Gap Analysis — WowFactor TUI
 
 **Date:** 2026-07-12

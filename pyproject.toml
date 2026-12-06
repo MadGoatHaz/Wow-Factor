@@ -5,7 +5,12 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "wowfactor"
 version = "1.1.1"
-description = "High-performance CPU benchmarking and comparison tool with real-time analytics, power management monitoring, and comprehensive data export"
+# DOC-AUDIT 2026-12-06: the old description claimed "power management
+# monitoring" and "real-time" analytics. Both were stale: the frequency
+# monitor was removed as a defect (D-21 — it sampled the warmup phase and was
+# never drained), and PowerPlanManager has zero in-app callers. The description
+# now matches what the app actually does.
+description = "Textual TUI CPU benchmark tool with an 80s arcade theme: single and batch runs, CPU comparison, score history, insights, and CSV/JSON/XML/YAML export"
 readme = "README.md"
 license = {text = "MIT"}
 requires-python = ">=3.12"
@@ -21,7 +26,9 @@ classifiers = [
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Topic :: System :: Benchmark",
-    "Topic :: System :: Monitoring",
+    # DOC-AUDIT 2026-12-06: "Topic :: System :: Monitoring" removed — the app
+    # monitors nothing (frequency monitor removed as defect D-21; power-plan
+    # manager has no in-app callers).
 ]
 dependencies = [
 # CLOSE-OUT F-7: `rich` was declared NOWHERE and arrived only transitively

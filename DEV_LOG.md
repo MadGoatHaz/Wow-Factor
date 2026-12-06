@@ -1,3 +1,10 @@
+> **HISTORICAL RECORD** (banner added by the 2026-12-06 documentation audit).
+> This is the root-level log of an earlier GUI-rework/Rust-port cycle; its
+> "809 tests" count and branch notes are from that era. The ACTIVE lease board
+> and worker log is `work/DEV_LOG.md` (untracked scratchpad), which records the
+> December 2026 rebuild and defect-fix campaign. Kept unmodified as a record.
+> Current state: see [README.md](README.md).
+
 # DEV_LOG.md - GUI Rework Cycle COMPLETE
 
 @@@ CURRENT_STATE @@@

@@ -1,3 +1,11 @@
+> **SUPERSEDED — HISTORICAL RECORD** (banner added by the 2026-12-06 documentation
+> audit). This planning document predates the December 2026 UI rebuild and
+> defect-fix campaign on `feature/arcade-theme`; the architecture, screen
+> inventory, file layout, and test counts it describe no longer exist. The v2.0.0
+> target below was never adopted — the declared version remains 1.1.1. It is kept
+> unmodified as a record of the planning history. Current state: see
+> [README.md](../README.md).
+
 # WowFactor Strategic Roadmap — v1.1.1 → v2.0.0
 
 **Generated:** 2026-07-12

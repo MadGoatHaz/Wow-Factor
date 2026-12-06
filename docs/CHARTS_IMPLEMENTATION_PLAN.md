@@ -1,3 +1,10 @@
+> **HISTORICAL RECORD** (banner added by the 2026-12-06 documentation audit).
+> This plan was written before the chart layer existed in its current form; it
+> references `wow_core.py` and a pre-rebuild `ui/components.py`. Charts now ship
+> as the **Insights** screen (Distribution / Trend / Stats tabs) with
+> `core/analytics_engine.py` behind them. Kept unmodified as a record of the
+> original plan. Current state: see [README.md](../README.md).
+
 # Charts Implementation Plan for WowFactor TUI
 
 ## 1. Recommended Libraries

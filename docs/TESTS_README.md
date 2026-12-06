@@ -1,103 +1,190 @@
-# WowFactor TUI Test Suite Documentation
+# WowFactor Test Suite Documentation
+
+Current inventory of the test suite, how to run it, and the harness that keeps
+it honest. (The previous version of this file described the April 2026 suite —
+60 passing tests, deleted files, fixed failures — and has been rewritten.)
 
 ## Overview
-This document provides an inventory of all test files, their functions, and execution instructions.
 
-## Test File Inventory
+- **1,545 tests** across 64 test files, collected in <1 s, full run ≈ 6 minutes
+  on the reference machine (CPython 3.14.10, Textual 8.2.8).
+- Pytest config lives in `pyproject.toml`: `asyncio_mode = "auto"`, markers
+  `slow` and `integration`, `testpaths = ["tests"]`.
+- The suite mixes pure unit tests, Textual `run_test()`/Pilot behavior pilots
+  against the real `WowFactorTUI`, and AST/structural guards.
 
-| File | Purpose | Key Tests |
-|------|---------|-----------|
-| `tests/test_config_manager.py` | Configuration loading/saving | Config creation, persistence, validation (11 tests) |
-| `tests/test_export_formats.py` | Export functionality (XML/YAML) | Format generation, file writing (8 tests) |
-| `tests/test_threading_logic.py` | Benchmark worker threading | Thread safety, progress reporting (3 tests - FAILING) |
-| `tests/test_worker_integration.py` | Worker class integration | Single/batch benchmark execution (1 test - FAILING) |
-| `tests/test_charts_ui.py` | UI chart rendering | Analytics/Trends screens |
-| `tests/test_loading_states.py` | Loading overlay behavior | State transitions |
-| `tests/test_pagination.py` | Data pagination logic | Page navigation, data slicing |
-| `tests/test_comparator.py` | CPU comparison engine | Benchmark result comparison (9 tests) |
-| `tests/test_aggregation.py` | Score aggregation logic | Best score calculation (8 tests) |
-| `tests/test_power_management.py` | Power plan handling | Windows/Linux compatibility |
-| `tests/test_cpu_sleep.py` | Cooldown/sleep functionality | Timing accuracy |
-| `tests/test_error_handling.py` | Exception handling coverage | Error scenarios |
-| `tests/test_final_functionality.py` | End-to-end flows | Complete user journeys (6 tests) |
-| `tests/comprehensive_test_suite.py` | Full integration testing | All components |
-| `tests/test_export_functionality.py` | Export UI flows | View/export best scores, compare CPU (3 tests) |
-| `tests/test_export_improvements.py` | CSV exporter implementation | CSV export functionality (1 test) |
-| `tests/test_threading_ui_integration.py` | Threading + UI integration | Validation, completion handlers (5 tests - FAILING) |
-| `tests/test_worker_cancel.py` | Worker cancellation logic | Cancel benchmark execution |
+## Running
 
-## Execution Instructions
-
-### Run Full Suite
 ```bash
-python -m pytest tests/ -v --tb=short
+pytest tests/                              # full suite (~6 min)
+pytest tests/test_benchmark_math.py -v     # one file
+pytest tests/ -m "not slow"                # marker filter
+pytest tests/ --cov=. --cov-report=html    # coverage (pytest-cov is a dev extra)
 ```
 
-### Run Specific Test File
-```bash
-python -m pytest tests/test_config_manager.py -v
-```
+The launcher (`wowfactor.py`) and CI both use the same declared floor:
+Python 3.12+. The suite is verified green on CPython 3.12.16 and 3.14.10.
 
-### Run with Coverage
-```bash
-pytest tests/ --cov=. --cov-report=html
-```
+## Harness (`tests/conftest.py`, `tests/factories.py`)
 
-### Skip Failing Tests (Threading Issues)
-```bash
-python -m pytest tests/ -v --tb=short --ignore=tests/test_threading_logic.py --ignore=tests/test_worker_integration.py --ignore=tests/test_threading_ui_integration.py
-```
+- **`factories.py`** — `make_result()` / `make_result_dict()` produce the REAL
+  nested result shape derived from `core.results.BenchmarkResult` (including
+  `schema_version`, `wall_time_seconds`, `warmup_seconds`; `total_operations`
+  is derived from `ops_per_second * duration_seconds` so a fixture can never
+  describe a record the app could not write). No test fabricates flat dicts.
+- **Corpus write-guard** — a session fixture installs a write-redirect guard
+  (`core.benchmark.set_results_write_guard`): any corpus mutation that resolves
+  to the real `benchmark_results/` lands in a per-session sandbox instead.
+  Production never installs the guard.
+- **Corpus snapshot detector** — an autouse guard snapshots the real corpus
+  (file set + per-file size/mtime) once per session and re-verifies after every
+  test; any test that adds, deletes, or modifies a real corpus file fails by
+  name with a bounded diff.
+- **Pilot fixtures** — `pilot_app()` / `wowfactor_app()` boot the real app
+  headlessly for behavior tests. Note: `run_test()` defaults
+  `notifications=False`; pilots that assert toasts must pass `notifications=True`.
+- **Navigation snapshot/restore** — an autouse fixture isolates
+  `NavigationManager` state between pilots.
 
-## Recent Changes (Phase 5 Restructuring)
+## Inventory (by group, collected counts)
 
-- **Import Chain Restructured:** All screen imports now use canonical `ui.screens.*` paths
-- **Duplicate Screens Removed:** `MainMenuScreen`, `RunSingleBenchmarkScreen`, `RunBatchBenchmarkScreen`, `ClearInvalidScoresResultScreen` consolidated to `ui/screens/*` modules
-- **Exception Handling Fixed:** Bare `except:` clauses replaced with `except Exception:` in test files
-- **Test Files Updated:** 6 test files had imports updated to reflect new screen locations
+### Engine & workers — 80 tests
+| File | Tests | Focus |
+|---|---|---|
+| `test_benchmark_math.py` | 28 | warmup exclusion, measured-phase denominator, schema v2 provenance, ops/sec invariant |
+| `test_benchmark_worker.py` | 36 | run orchestration, stop event, cache invalidation, interrupted-run semantics |
+| `test_threading_logic.py` | 3 | worker threading mechanics |
+| `test_threading_ui_integration.py` | 9 | validation, single-notify, stop-event plumbing |
+| `test_cpu_sleep.py` | 2 | cooldown timing |
+| `test_worker_cancel.py` | 1 | cancellation path |
+| `test_worker_integration.py` | 1 | end-to-end run |
 
-## Verification Status (Phase 5 Final)
+### Data contract & results — 123 tests
+| File | Tests | Focus |
+|---|---|---|
+| `test_results_model.py` | 35 | `core/results.py` typed model, parsing, `ResultIndex` |
+| `test_result_contract.py` | 29 | AST lint: no raw-dict schema reads anywhere under `ui/` |
+| `test_result_consumption.py` | 8 | screens consume typed results correctly |
+| `test_factories.py` | 17 | fixtures cross-checked against the real validator |
+| `test_score_version_segregation.py` | 34 | v1/v2 segregation: rankings, engine scoping, UI columns, cross-scale refusal |
 
-| Check | Status | Details |
-|-------|--------|---------|
-| Import chain resolution | PASS | `import wowfactor` successful |
-| Screen consolidation | PASS | Only `LoadingOverlay` remains in `ui/components.py` |
-| Exception handling hygiene | PASS | No bare `except:` in project code (only 3rd-party deps) |
-| Application launch | PASS | TUI renders main menu correctly |
-| Test suite execution | PARTIAL | **60 passed, 9 failed, 1 skipped** |
+### Validation & config — 58 tests
+| File | Tests | Focus |
+|---|---|---|
+| `test_validation.py` | 47 | duration/threads/batch-runs bounds (batch floor is 1, ceiling 100) |
+| `test_config_manager.py` | 11 | profiles + JSON settings store |
 
-### Failing Tests Summary
+### Analytics & comparison — 126 tests
+| File | Tests | Focus |
+|---|---|---|
+| `test_analytics_engine.py` | 54 | statistics, trends, outliers, comparison math |
+| `test_comparator.py` | 10 | `ResultsComparator` (core utility; no UI callers) |
+| `test_aggregation.py` | 9 | best-score aggregation |
+| `test_comp_keyboard_shortcuts.py` | 24 | harmonized binding vocabulary |
+| `test_comp_ui_ux_consistency.py` | 11 | Help keymap vs. framework merged bindings |
+| `test_comp_data_visualization.py` | 4 | chart data plumbing |
+| `test_comp_error_handling.py` | 4 | compare error paths |
+| `test_comp_regression.py` | 4 | pinned regressions |
+| `test_comp_search_filters.py` | 4 | filter behavior |
+| `test_comp_integration.py` | 2 | end-to-end compare |
 
-| Test File | Failed Tests | Root Cause |
-|-----------|--------------|------------|
-| `test_threading_logic.py` (3 failures) | `test_single_threaded_execution`, `test_multi_threaded_execution`, `test_result_structure_with_threads` | `RuntimeError: Queue objects should only be shared between processes through inheritance` - multiprocessing queue serialization issue in [`core/benchmark.py`](core/benchmark.py:360) |
-| `test_worker_integration.py` (1 failure) | `test_basic_functionality` | Same multiprocessing queue serialization error |
-| `test_threading_ui_integration.py` (5 failures) | All validation and completion tests | `RuntimeError: NavigationManager not initialized. Call initialize() first.` - test setup missing app initialization |
+### Export — 80 tests
+| File | Tests | Focus |
+|---|---|---|
+| `test_exporters.py` | 53 | all four formats + analytics reports, atomic writes, version columns |
+| `test_export_functionality.py` | 13 | `export_results()` pipeline, real error surfacing |
+| `test_export_formats.py` | 8 | format correctness |
+| `test_export_improvements.py` | 6 | export edge cases |
 
-## Test Results Summary
+### UI screens & navigation — 256 tests
+| File | Tests | Focus |
+|---|---|---|
+| `test_app_comprehensive.py` | 62 | broad app behavior |
+| `test_i6_profile_creation.py` | 29 | ProfilesScreen CRUD + active-profile prefill |
+| `test_i3_compare_cpu_dropdown.py` | 22 | Compare screen behavior |
+| `test_i5_footer.py` | 23 | footer/bindings presence |
+| `test_i4_progress_bars.py` | 14 | progress API facts, mode toggle, cooldown interruptibility |
+| `test_confirm_modal.py` | 15 | ConfirmModal: real delete, cancel paths, honest wording |
+| `test_navigation.py` | 14 | navigation contract + negative guards |
+| `test_notifications.py` | 12 | native notify pilots |
+| `test_settings_screen.py` | 16 | all three themes reachable, live-apply + persist, switches, data section |
+| `test_pagination.py` | 9 | page math, clamping, goto |
+| `test_charts_ui.py` | 16 | Insights tabs, trend pane ids, sparklines |
+| `test_scores_screen.py` | 8 | modes, empty/error/corrupt states |
+| `test_compare_screen.py` | 5 | dropdown population, verdict, column safety |
+| `test_i2_search_filter.py` | 5 | debounce coalescing, single disk scan |
+| `test_reachability.py` | 6 | every SCREENS entry reachable from the menu (C6) |
 
-```
-=========================== short test summary info ============================
-FAILED tests/test_threading_logic.py::test_single_threaded_execution
-FAILED tests/test_threading_logic.py::test_multi_threaded_execution  
-FAILED tests/test_threading_logic.py::test_result_structure_with_threads
-FAILED tests/test_threading_ui_integration.py::TestThreadingUIIntegration::test_on_benchmark_completion_success
-FAILED tests/test_threading_ui_integration.py::TestThreadingUIIntegration::test_start_benchmark_validation_invalid_threads
-FAILED tests/test_threading_ui_integration.py::TestThreadingUIIntegration::test_start_benchmark_validation_max_threads_warning
-FAILED tests/test_threading_ui_integration.py::TestThreadingUIIntegration::test_start_benchmark_validation_non_integer_threads
-FAILED tests/test_threading_ui_integration.py::TestThreadingUIIntegration::test_start_benchmark_validation_valid
-FAILED tests/test_worker_integration.py::test_basic_functionality
-=================== 9 failed, 60 passed, 1 skipped in 35.97s ===================
-```
+### Theme & design system — 202 tests
+| File | Tests | Focus |
+|---|---|---|
+| `test_design_system.py` | 148 | token completeness, WCAG matrix computed from palette constants, CSS coverage, render pilots |
+| `test_theme_tokens.py` | 42 | palette/token integrity, TCSS hygiene (no `$var:` defs, no hex literals) |
+| `test_theme_switching.py` | 12 | theme resolution + persistence round-trip |
 
-## Remediation Recommendations
+### System integration — 16 tests
+| File | Tests | Focus |
+|---|---|---|
+| `test_system_deps.py` | 12 | GameMode status query (pure; no install path exists) |
+| `test_power_management.py` | 4 | `PowerPlanManager` (core utility; no UI callers) |
 
-### Issue 1: Multiprocessing Queue Serialization
-**Location:** [`core/benchmark.py`](core/benchmark.py:347-362)  
-**Fix Strategy:** Pass queue via process inheritance (child process creation) rather than as function argument. Use `multiprocessing.Process` with queue passed at spawn time, or refactor to use callbacks/IPC mechanisms that support serialization.
+### Integrity & honesty — 61 tests
+| File | Tests | Focus |
+|---|---|---|
+| `test_data_integrity.py` | 43 | path anchoring, atomic writes, filename uniqueness, save-failure signaling |
+| `test_corpus_isolation_guard.py` | 13 | the write-guard and snapshot detector themselves |
+| `test_honesty.py` | 5 | no algorithm selector in `ui/`; capability sentence pinned verbatim |
 
-### Issue 2: NavigationManager Initialization in Tests
-**Location:** [`tests/test_threading_ui_integration.py`](tests/test_threading_ui_integration.py:57-102)  
-**Fix Strategy:** Add proper test setup with `@pytest.fixture` that initializes `NavigationManager` and mocks app context before screen instantiation.
+### Defect-campaign batches — 269 tests
+Regression nets from the December 2026 defect-fix campaign; each batch pins one
+defect class with pre-fix discrimination proven.
+| File | Tests | Focus |
+|---|---|---|
+| `test_launcher_deps_batch.py` | 62 | launcher hygiene, dependency drift audit, dead-code deletion guards |
+| `test_math_honesty_batch.py` | 43 | std-dev definition, winner/tie math, trend provenance, histogram coverage |
+| `test_uistate_config_batch.py` | 38 | disclosure widgets, class-toggled visibility, merged-binding help, persistence rollback |
+| `test_r3_regression_batch.py` | 41 | round-3 regression findings |
+| `test_concurrency_perf_batch.py` | 30 | non-blocking batch, stop event, no UI-thread scans |
+| `test_error_handling_batch.py` | 21 | single corpus reader, cleanup scope, counted==deleted |
+| `test_closeout_fixes.py` | 33 | close-out items (scale disclosure, suspect marking, default-screen trap) |
+| `test_error_handling.py` | 1 | legacy smoke |
 
----
-*Last Updated: Phase 5 Final Verification (2026-04-15)*
+### Infrastructure & startup — 274 tests
+| File | Tests | Focus |
+|---|---|---|
+| `test_harness_all_paths.py` | 127 | cross-cutting core+UI path coverage |
+| `test_import_hygiene.py` | 105 | every module imports on the declared floor; no eager-annotation traps |
+| `test_integration_app_startup.py` | 23 | app boots to the menu |
+| `test_pilot_harness.py` | 17 | the pilot harness itself |
+| `test_final_functionality.py` | 2 | legacy end-to-end smoke |
+
+## Environment-sensitive tests (known, reported)
+
+Two tests can fail for environmental reasons, not code reasons:
+
+1. `test_uistate_config_batch.py::TestMalformedValueIsMarkedInvalidNotFatal::test_the_real_corpus_is_unaffected`
+   asserts the live corpus contains exactly 4056 records. It fails whenever the
+   corpus legitimately grows (e.g. a real benchmark run adds a v2 record). The
+   assertion guards the value-gate fix, but hardcoding the count makes it
+   corpus-drift-sensitive.
+2. `test_benchmark_math.py::TestWarmupExclusion::test_multithread_denominator_is_the_phase_length_not_the_sum`
+   is timing-sensitive under full-suite load (thread-startup stagger); it passes
+   in isolation.
+
+Everything else was green at the last QA gate (1545 passed / 0 failed on both
+CPython 3.12.16 and 3.14.10).
+
+## CI
+
+`.github/workflows/ci.yml` — Ubuntu, Python 3.12 and 3.13 matrix:
+`ruff check .`, then `pytest tests/` (with `test_benchmark_worker.py` split
+into a separate `continue-on-error` step with a 60 s timeout, because real
+benchmark runs are slow on shared runners).
+
+## Notes
+
+- `tests/test_worker_cancel_proper.py` is an empty file (0 collected); it is a
+  leftover placeholder, not coverage.
+- The suite writes to `logs/wowfactor.log` and may touch `~/.config/wowfactor/`
+  when tests build a default `ConfigManager`. Neither is the benchmark corpus,
+  but both are outside the repo's isolation guarantees.

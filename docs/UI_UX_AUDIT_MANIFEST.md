@@ -1,3 +1,11 @@
+> **HISTORICAL RECORD — SUPERSEDED** (banner added by the 2026-12-06
+> documentation audit). This audit describes the pre-rebuild UI (`views.py`,
+> `ui/components.py`, `RunSingleBenchmarkScreen`, `RunBatchBenchmarkScreen`,
+> `ClearInvalidScoresResultScreen`). All of it was replaced by the December
+> 2026 rebuild (8 screens + 2 modals, token-based theming, typed data
+> contract). The defect findings it raises were addressed by that campaign.
+> Kept unmodified as a record. Current state: see [README.md](../README.md).
+
 # UI/UX Technical Manifest
 ## Screen-Based Architecture Audit Report
 

@@ -1,3 +1,11 @@
+> **HISTORICAL RECORD — SUPERSEDED** (banner added by the 2026-12-06
+> documentation audit). This document describes the pre-rebuild architecture
+> (`wow_core.py`, `ui/components.py`, the multiprocessing engine, six menu
+> options) and duplicates most of `DOCUMENTATION.md`. It has not been updated
+> for the December 2026 rebuild (8-screen UI, typed data contract, v1/v2 score
+> versions, arcade themes). Kept unmodified as a record. Current state: see
+> [README.md](../README.md).
+
 # WOW Factor TUI Documentation
 
 ## Overview

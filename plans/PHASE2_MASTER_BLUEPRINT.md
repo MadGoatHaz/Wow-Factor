@@ -1,3 +1,10 @@
+> **SUPERSEDED — HISTORICAL RECORD** (banner added by the 2026-12-06 documentation
+> audit). This planning document predates the December 2026 UI rebuild and
+> defect-fix campaign on `feature/arcade-theme`; the architecture, screen
+> inventory, file layout, and test counts it describe no longer exist. It is kept
+> unmodified as a record of the planning history. Current state: see
+> [README.md](../README.md).
+
 # PHASE 2: ARCHITECTURE & BLUEPRINTING
 ## Master Blueprint for WowFactor v1.1.0 Architecture Improvements
 

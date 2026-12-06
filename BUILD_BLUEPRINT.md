@@ -1,3 +1,12 @@
+> **HISTORICAL RECORD — SUPERSEDED** (banner added by the 2026-12-06
+> documentation audit). This is the April 2026 blueprint for the v1.1.0
+> professionalization push. Much of it was executed (pyproject.toml, CI,
+> type hints, exceptions), but the project structure it describes
+> (`ui/components.py`, `wow_core.py`, the multiprocessing engine, the test
+> counts) no longer exists — the December 2026 rebuild replaced the UI layer,
+> moved to threads, and grew the suite to ~1,545 tests. Kept unmodified as a
+> record of the original blueprint. Current state: see [README.md](README.md).
+
 # WowFactor v1.1.0 — Professional Build Blueprint
 
 **Document Version:** 1.0  
