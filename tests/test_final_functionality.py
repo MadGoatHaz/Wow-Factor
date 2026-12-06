@@ -58,19 +58,50 @@ def test_core_functionality():
 
 
 def test_css_styling():
-    """Test that CSS styling is properly defined in styles.tcss."""
+    """Test that styling tokens are referenced in styles.tcss and supplied
+    at runtime by the theme system (ui/theme.py), per PLAN UX-2.
+
+    Since UX-2, styles.tcss must NOT define file-level `$name: value;`
+    variables: Textual's parser lets them shadow Theme.variables and
+    silently block theme switching. Tokens are referenced as `$name` in
+    rules and supplied at runtime by build_themes() (Theme.variables),
+    with WowFactorTUI.get_theme_variable_defaults() as fallback pool.
+    """
     import os
-    tcss_path = os.path.join(
-        os.path.dirname(os.path.abspath(__file__)), "..", "ui", "styles.tcss"
+    import re
+    repo_root = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), ".."
     )
+    if os.path.abspath(repo_root) not in sys.path:
+        sys.path.insert(0, os.path.abspath(repo_root))
+    from ui.theme import THEME_NAMES, build_themes
+
+    tcss_path = os.path.join(repo_root, "ui", "styles.tcss")
     assert os.path.exists(tcss_path), f"styles.tcss not found at {tcss_path}"
     with open(tcss_path, "r") as f:
         content = f.read()
-    assert "$color-primary:" in content, "TCSS should define $color-primary variable"
-    assert "$bg-dark:" in content, "TCSS should define $bg-dark variable"
-    assert "background: $bg-dark" in content or "$bg-dark" in content, \
-        "TCSS rules should reference $ variables"
-    print("✓ CSS styling present")
+
+    # Rules reference the runtime-supplied tokens.
+    assert "$color-primary" in content, "TCSS rules should reference $color-primary"
+    assert "$bg-dark" in content, "TCSS rules should reference $bg-dark"
+
+    # Regression guard: file-level definitions would shadow Theme.variables.
+    offenders = [
+        line for line in content.splitlines()
+        if re.match(r"^\s*\$[\w-]+\s*:", line)
+    ]
+    assert offenders == [], f"TCSS must not define variables at file level: {offenders}"
+
+    # Runtime supply: every registered theme provides the token variables.
+    themes = build_themes()
+    assert set(themes) == set(THEME_NAMES), f"unexpected theme registry: {set(themes)}"
+    for name, theme in themes.items():
+        for token in ("color-primary", "bg-dark"):
+            assert token in theme.variables, (
+                f"theme '{name}' must supply runtime token '{token}'"
+            )
+        assert theme.variables["color-primary"], f"theme '{name}' token empty"
+    print("✓ CSS styling present (runtime theme token supply verified)")
 
 
 def test_button_id_consistency():
