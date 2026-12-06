@@ -793,36 +793,52 @@ class TestScreenViewAllScores:
         assert screen.total_pages == 1
 
     def test_filter_scores_logic(self):
-        """Test the _filter_scores filtering logic directly."""
-        from ui.screens.views.navigation import ViewAllScoresScreen
-        from ui.navigation import NavigationManager
-        NavigationManager._instance = None
-        screen = ViewAllScoresScreen()
-        screen.original_all_scores = [
-            {"processor_model": "AMD Test CPU", "platform": "Linux", "timestamp": "2025-01-01"},
-            {"processor_model": "Intel Test CPU", "platform": "Linux", "timestamp": "2025-01-01"},
+        """Filter logic matches CPU model, platform, and timestamp.
+
+        R-03: the old version of this test re-implemented the screen's flat
+        field-list filter INLINE (``score.get(field)`` over
+        ``["processor_model", "platform", "timestamp"]``) and asserted that
+        list as correct — encoding the audit's DATA_CONTRACT bug (those flat
+        keys never match nested records). The inline copy is deleted; the
+        canonical filter now lives in ``core.results.filter_results`` and is
+        exercised here against typed fixtures from the shared factory.
+        """
+        from factories import make_result
+        from core.results import filter_results
+
+        results = [
+            make_result(processor_model="AMD Test CPU", platform="Linux",
+                        timestamp="2025-01-01 00:00:00"),
+            make_result(processor_model="Intel Test CPU", platform="Linux",
+                        timestamp="2025-01-02 00:00:00"),
         ]
-        # Test filter logic directly without calling _update_table
-        search_lower = "AMD".lower()
-        filtered = [
-            score for score in screen.original_all_scores
-            if any(
-                str(score.get(field, "")).lower().find(search_lower) >= 0
-                for field in ["processor_model", "platform", "timestamp"]
-            )
-        ]
+
+        # CPU model substring
+        filtered = filter_results(results, "AMD")
         assert len(filtered) == 1
-        assert "AMD" in filtered[0]["processor_model"]
+        assert "AMD" in filtered[0].cpu_model
+
+        # Platform substring (the flat field list NEVER matched this)
+        filtered = filter_results(results, "linux")
+        assert len(filtered) == 2
+
+        # Timestamp substring
+        filtered = filter_results(results, "2025-01-02")
+        assert len(filtered) == 1
+        assert filtered[0].timestamp == "2025-01-02 00:00:00"
 
     def test_filter_scores_empty_term_resets(self):
-        """Test that empty search term resets to full dataset."""
+        """Empty search term resets to the full dataset."""
+        from factories import make_result
         from ui.screens.views.navigation import ViewAllScoresScreen
         from ui.navigation import NavigationManager
         NavigationManager._instance = None
         screen = ViewAllScoresScreen()
         screen.original_all_scores = [
-            {"processor_model": "AMD Test", "platform": "Linux", "timestamp": "2025-01-01"},
-            {"processor_model": "Intel Test", "platform": "Linux", "timestamp": "2025-01-01"},
+            make_result(processor_model="AMD Test", platform="Linux",
+                        timestamp="2025-01-01 00:00:00"),
+            make_result(processor_model="Intel Test", platform="Linux",
+                        timestamp="2025-01-01 00:00:00"),
         ]
         # Simulate the empty search behavior: filtered_scores resets to original
         screen.filtered_scores = list(screen.original_all_scores)

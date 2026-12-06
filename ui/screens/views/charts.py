@@ -22,9 +22,11 @@ from ui.shared import RETRO_GRADIENT_COLORS, colorize_text_gradient, WowFactorHe
 # Import core functions for data access and formatting
 from core.benchmark import (
     get_scores_for_cpu,
-    _get_all_valid_scores,
     format_large_number,
 )
+# R-03 (audit C4 / plan §5.2): the nested-vs-flat result contract is fixed once
+# in core.results; this screen consumes typed accessors, never raw dict keys.
+from core.results import load_results, unique_cpu_models
 
 from ..base_screen import BaseScreen
 
@@ -84,15 +86,15 @@ class CompareCPUScreen(BaseScreen):
         self.load_available_cpus()
 
     def load_available_cpus(self) -> None:
-        """Load list of available CPU models from benchmark data."""
+        """Load list of available CPU models from benchmark data.
+
+        R-03 fix (audit V12): the old code read ``score.get("processor_model")``
+        — a FLAT key that never exists in the nested on-disk shape — so the
+        dropdowns were always empty. Now sourced from ``core.results`` typed
+        accessors (``unique_cpu_models`` over ``load_results``).
+        """
         try:
-            scores = _get_all_valid_scores()
-            cpu_models: set[str] = set()
-            for score in scores:
-                model = score.get("processor_model", "")
-                if model:
-                    cpu_models.add(model)
-            self.available_cpus = sorted(cpu_models)
+            self.available_cpus = unique_cpu_models(load_results())
             self._populate_select_widgets()
             self.query_one("#loading_display", Static).display = False
         except Exception as e:
@@ -204,7 +206,9 @@ class CompareCPUScreen(BaseScreen):
         for each CPU with better/worse visual differentiation.
         """
         table = self.query_one("#comparison_table", DataTable)
-        table.clear()
+        # V8 (audit-verified): default clear() does NOT drop columns, so repeated
+        # compares accumulated columns and re-adding a key raises DuplicateKey.
+        table.clear(columns=True)
 
         cpu1_name = self._get_selected_cpu("first_cpu_select")
         cpu2_name = self._get_selected_cpu("second_cpu_select")

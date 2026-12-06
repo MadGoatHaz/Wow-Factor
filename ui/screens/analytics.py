@@ -24,6 +24,11 @@ from textual.widgets import TabbedContent, TabPane
 from textual_plotext import PlotextPlot
 from core.benchmark import _get_all_valid_scores, aggregate_scores_by_cpu, get_score_distribution
 from core.analytics_engine import AnalyticsEngine
+# R-03 (plan §5.2): this screen's OWN schema reads go through the typed
+# core.results contract. The raw dicts stay on ``all_scores`` because
+# AnalyticsEngine and the core aggregation helpers consume that shape; the
+# rendering code below never hand-rolls ``system`` key access again.
+from core.results import BenchmarkResult, group_by_cpu, parse_result
 
 
 def convert_timestamp_to_unix(timestamp_str: str) -> float:
@@ -119,32 +124,34 @@ class TrendsChartScreen(BaseScreen):
             all_plot.plt.title("No Data Available")
             all_plot.refresh()
             return
-        
+
+        # R-03: typed results via core.results (single schema-aware module).
+        results: List[BenchmarkResult] = [
+            parsed
+            for parsed in (parse_result(d) for d in self.all_scores)
+            if parsed is not None
+        ]
+
         # Group scores by CPU model and sort by timestamp
-        cpu_scores_by_time: Dict[str, List[Dict]] = {}
-        for score in self.all_scores:
-            cpu_model = score.get('system', {}).get('processor_model', 'Unknown')
-            if cpu_model not in cpu_scores_by_time:
-                cpu_scores_by_time[cpu_model] = []
-            cpu_scores_by_time[cpu_model].append(score)
-        
+        cpu_scores_by_time: Dict[str, List[BenchmarkResult]] = group_by_cpu(results)
+
         # Sort each CPU's scores by timestamp
         for cpu_model in cpu_scores_by_time:
-            cpu_scores_by_time[cpu_model].sort(key=lambda x: x.get('timestamp', ''))
-        
+            cpu_scores_by_time[cpu_model].sort(key=lambda r: r.when)
+
         # Render "All CPUs Combined" chart - shows all data points together
         all_plot = self.query_one("#all_cpus_plot", PlotextPlot)
         all_plot.plt.clear_data()
-        
+
         if cpu_scores_by_time:
             # Collect all timestamps and scores for combined view
             all_timestamps = []
             all_scores_list = []
             for cpu_model, scores in cpu_scores_by_time.items():
-                for score in scores:
-                    ts = score.get('timestamp', '')
+                for result in scores:
+                    ts = result.timestamp
                     all_timestamps.append(convert_timestamp_to_unix(ts))
-                    all_scores_list.append(score.get('ops_per_second', 0))
+                    all_scores_list.append(result.ops_per_second)
             
             if all_timestamps and all_scores_list:
                 # Sort by Unix timestamp
@@ -164,7 +171,7 @@ class TrendsChartScreen(BaseScreen):
         # Update the CPU-specific tab with actual CPU tabs
         self._update_cpu_tabs(cpu_scores_by_time)
     
-    def _update_cpu_tabs(self, cpu_scores_by_time: Dict[str, List[Dict]]) -> None:
+    def _update_cpu_tabs(self, cpu_scores_by_time: Dict[str, List[BenchmarkResult]]) -> None:
         """Update the TabbedContent to show individual CPU trend charts."""
         tabbed_content = self.query_one(TabbedContent)
 
@@ -356,14 +363,20 @@ class AnalyticsScreen(BaseScreen):
         freq_data = []
         scores_for_freq = []
         
-        for score_data in self.all_scores:
-            ops_per_sec = score_data.get('ops_per_second', 0)
-            num_threads = score_data.get('num_threads', 1)
-            
-            # Get frequency from system info, convert to GHz if needed
-            sys_info = score_data.get('system', {})
-            freq_str = sys_info.get('processor_frequency', 'N/A')
-            
+        # R-03: typed results via core.results — the loop below reads
+        # ``ops_per_second``/``num_threads``/``frequency`` off the typed model,
+        # never hand-rolled ``system`` key access.
+        for result in (
+            parsed
+            for parsed in (parse_result(d) for d in self.all_scores)
+            if parsed is not None
+        ):
+            ops_per_sec = result.ops_per_second
+            num_threads = result.num_threads
+
+            # Frequency from the typed system info, converted to GHz below
+            freq_str = result.frequency
+
             try:
                 # Parse frequency - could be "3.5GHz" or similar format
                 import re
@@ -374,12 +387,12 @@ class AnalyticsScreen(BaseScreen):
                     # Try parsing as Hz and convert to GHz
                     freq_val = float(str(freq_str).replace('GHz', '').replace('MHz', ''))
                     freq_ghz = freq_val / 1000 if 'MHz' in str(freq_str) else freq_val
-                
+
                 freq_data.append(freq_ghz)
                 scores_for_freq.append(ops_per_sec)
             except (ValueError, TypeError):
                 pass
-            
+
             threads_data.append(num_threads)
             scores_for_threads.append(ops_per_sec)
 

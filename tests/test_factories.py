@@ -19,7 +19,6 @@ from factories import (
     LEGACY_FLAT_KEYS,
     RESULT_TOP_LEVEL_KEYS,
     SYSTEM_NESTED_KEYS,
-    FactoryResult,
     make_invalid_result_dict,
     make_result,
     make_result_dict,
@@ -77,8 +76,11 @@ class TestNestedShape:
 
 class TestTypedFactory:
     def test_make_result_returns_the_frozen_model(self):
+        from core.results import BenchmarkResult
+
         result = make_result()
-        assert isinstance(result, FactoryResult)
+        # R-02 re-pointed the factory at the REAL type (no more stand-in).
+        assert isinstance(result, BenchmarkResult)
 
     def test_accessors_mirror_the_dict(self):
         result = make_result(processor_model="Apple M2 Pro", platform="darwin")

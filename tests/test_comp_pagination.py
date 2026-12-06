@@ -16,9 +16,9 @@ from unittest.mock import Mock
 project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, project_root)
 
-from core.benchmark import (
-    _get_all_valid_scores, _invalidate_all_cache, _cache
-)
+from core.benchmark import _invalidate_all_cache, _cache
+# R-03: the screen holds typed results; feed it the typed corpus.
+from core.results import load_results
 from ui.screens.views import ViewAllScoresScreen
 
 
@@ -121,9 +121,10 @@ class TestPaginationComprehensive(unittest.TestCase):
 
         screen.query_one = Mock(side_effect=query_one_side_effect)
 
-        scores = _get_all_valid_scores()
+        # R-03: typed results from the nested corpus (the screen's contract).
+        scores = load_results()
         screen.original_all_scores = scores
-        screen.filtered_scores = scores
+        screen.filtered_scores = list(scores)
         screen.total_items = len(scores)
         screen.page_size = 50
         screen._calculate_pages()
@@ -152,9 +153,11 @@ class TestPaginationComprehensive(unittest.TestCase):
         self._create_large_dataset(150)
 
         screen = ViewAllScoresScreen()
-        scores = _get_all_valid_scores()
+        # R-03: typed results (inert here — boundary navigation never renders —
+        # but the screen's contract is typed rows).
+        scores = load_results()
         screen.original_all_scores = scores
-        screen.filtered_scores = scores
+        screen.filtered_scores = list(scores)
         screen.total_items = len(scores)
         screen.page_size = 50
         screen._calculate_pages()

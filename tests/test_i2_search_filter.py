@@ -42,58 +42,67 @@ class TestOriginalAllScoresInitialization:
 
 
 class TestSearchFilterLogic:
-    """Verify the _filter_scores method logic directly."""
+    """Verify the _filter_scores method logic directly.
+
+    R-03: the screen holds typed ``core.results.BenchmarkResult`` rows and
+    filters via ``core.results.filter_results``. Fixtures come from the shared
+    factory (real nested shape) — the old flat ``{"processor_model": ...}``
+    dicts encoded the buggy shape core never produced.
+    """
 
     def test_filter_scores_by_processor_model(self):
-        """_filter_scores correctly filters by processor_model."""
+        """_filter_scores correctly filters by CPU model."""
+        from factories import make_result
         from ui.screens.views.rendering import ViewBestScoresScreen
         from ui.navigation import NavigationManager
         NavigationManager._instance = None
         screen = ViewBestScoresScreen()
         screen.original_all_scores = [
-            {"processor_model": "Intel Core i7", "platform": "linux",
-             "ops_per_second": 1000, "num_threads": 4, "timestamp": "2026-01-01"},
-            {"processor_model": "AMD Ryzen 9", "platform": "darwin",
-             "ops_per_second": 2000, "num_threads": 8, "timestamp": "2026-01-02"},
-            {"processor_model": "Intel Xeon", "platform": "linux",
-             "ops_per_second": 3000, "num_threads": 16, "timestamp": "2026-01-03"},
+            make_result(processor_model="Intel Core i7", platform="linux",
+                        ops_per_second=1000, num_threads=4, timestamp="2026-01-01 12:00:00"),
+            make_result(processor_model="AMD Ryzen 9", platform="darwin",
+                        ops_per_second=2000, num_threads=8, timestamp="2026-01-02 12:00:00"),
+            make_result(processor_model="Intel Xeon", platform="linux",
+                        ops_per_second=3000, num_threads=16, timestamp="2026-01-03 12:00:00"),
         ]
         screen.current_data = list(screen.original_all_scores)
         # Patch _update_table_with_scores to avoid needing mounted app
         screen._update_table_with_scores = lambda data: None
         screen._filter_scores("Intel")
         assert len(screen.current_data) == 2
-        assert all("Intel" in s["processor_model"] for s in screen.current_data)
+        assert all("Intel" in r.cpu_model for r in screen.current_data)
 
     def test_filter_scores_by_platform(self):
         """_filter_scores correctly filters by platform."""
+        from factories import make_result
         from ui.screens.views.rendering import ViewBestScoresScreen
         from ui.navigation import NavigationManager
         NavigationManager._instance = None
         screen = ViewBestScoresScreen()
         screen.original_all_scores = [
-            {"processor_model": "CPU-A", "platform": "linux",
-             "ops_per_second": 1000, "num_threads": 4, "timestamp": "2026-01-01"},
-            {"processor_model": "CPU-B", "platform": "darwin",
-             "ops_per_second": 2000, "num_threads": 8, "timestamp": "2026-01-02"},
-            {"processor_model": "CPU-C", "platform": "linux",
-             "ops_per_second": 3000, "num_threads": 16, "timestamp": "2026-01-03"},
+            make_result(processor_model="CPU-A", platform="linux",
+                        ops_per_second=1000, num_threads=4, timestamp="2026-01-01 12:00:00"),
+            make_result(processor_model="CPU-B", platform="darwin",
+                        ops_per_second=2000, num_threads=8, timestamp="2026-01-02 12:00:00"),
+            make_result(processor_model="CPU-C", platform="linux",
+                        ops_per_second=3000, num_threads=16, timestamp="2026-01-03 12:00:00"),
         ]
         screen.current_data = list(screen.original_all_scores)
         screen._update_table_with_scores = lambda data: None
         screen._filter_scores("darwin")
         assert len(screen.current_data) == 1
-        assert screen.current_data[0]["platform"] == "darwin"
+        assert screen.current_data[0].platform == "darwin"
 
     def test_filter_scores_case_insensitive(self):
         """Search filtering is case insensitive."""
+        from factories import make_result
         from ui.screens.views.rendering import ViewBestScoresScreen
         from ui.navigation import NavigationManager
         NavigationManager._instance = None
         screen = ViewBestScoresScreen()
         screen.original_all_scores = [
-            {"processor_model": "Intel Core i7", "platform": "Linux",
-             "ops_per_second": 1000, "num_threads": 4, "timestamp": "2026-01-01"},
+            make_result(processor_model="Intel Core i7", platform="Linux",
+                        ops_per_second=1000, num_threads=4, timestamp="2026-01-01 12:00:00"),
         ]
         screen.current_data = list(screen.original_all_scores)
         screen._update_table_with_scores = lambda data: None
@@ -105,13 +114,14 @@ class TestSearchFilterLogic:
 
     def test_filter_scores_no_match(self):
         """Filtering with no matches returns empty current_data."""
+        from factories import make_result
         from ui.screens.views.rendering import ViewBestScoresScreen
         from ui.navigation import NavigationManager
         NavigationManager._instance = None
         screen = ViewBestScoresScreen()
         screen.original_all_scores = [
-            {"processor_model": "CPU-A", "platform": "linux",
-             "ops_per_second": 1000, "num_threads": 4, "timestamp": "2026-01-01"},
+            make_result(processor_model="CPU-A", platform="linux",
+                        ops_per_second=1000, num_threads=4, timestamp="2026-01-01 12:00:00"),
         ]
         screen.current_data = list(screen.original_all_scores)
         screen._update_table_with_scores = lambda data: None
@@ -120,15 +130,16 @@ class TestSearchFilterLogic:
 
     def test_filter_scores_clear_restores_full_dataset(self):
         """Clearing search (empty string) restores full dataset."""
+        from factories import make_result
         from ui.screens.views.rendering import ViewBestScoresScreen
         from ui.navigation import NavigationManager
         NavigationManager._instance = None
         screen = ViewBestScoresScreen()
         screen.original_all_scores = [
-            {"processor_model": "CPU-A", "platform": "linux",
-             "ops_per_second": 1000, "num_threads": 4, "timestamp": "2026-01-01"},
-            {"processor_model": "CPU-B", "platform": "darwin",
-             "ops_per_second": 2000, "num_threads": 8, "timestamp": "2026-01-02"},
+            make_result(processor_model="CPU-A", platform="linux",
+                        ops_per_second=1000, num_threads=4, timestamp="2026-01-01 12:00:00"),
+            make_result(processor_model="CPU-B", platform="darwin",
+                        ops_per_second=2000, num_threads=8, timestamp="2026-01-02 12:00:00"),
         ]
         screen.current_data = list(screen.original_all_scores)
         # Track calls to _update_table_with_scores
@@ -146,15 +157,16 @@ class TestSearchFilterLogic:
 
     def test_filter_scores_does_not_mutate_original(self):
         """Filtering does not mutate original_all_scores."""
+        from factories import make_result
         from ui.screens.views.rendering import ViewBestScoresScreen
         from ui.navigation import NavigationManager
         NavigationManager._instance = None
         screen = ViewBestScoresScreen()
         screen.original_all_scores = [
-            {"processor_model": "CPU-A", "platform": "linux",
-             "ops_per_second": 1000, "num_threads": 4, "timestamp": "2026-01-01"},
-            {"processor_model": "CPU-B", "platform": "darwin",
-             "ops_per_second": 2000, "num_threads": 8, "timestamp": "2026-01-02"},
+            make_result(processor_model="CPU-A", platform="linux",
+                        ops_per_second=1000, num_threads=4, timestamp="2026-01-01 12:00:00"),
+            make_result(processor_model="CPU-B", platform="darwin",
+                        ops_per_second=2000, num_threads=8, timestamp="2026-01-02 12:00:00"),
         ]
         screen.current_data = list(screen.original_all_scores)
         screen._update_table_with_scores = lambda data: None
@@ -170,27 +182,24 @@ class TestFilterUsesOriginalAllScores:
 
     def test_filter_uses_original_all_scores(self):
         """_filter_scores filters from original_all_scores, not current_data."""
+        from factories import make_result
         from ui.screens.views.rendering import ViewBestScoresScreen
         from ui.navigation import NavigationManager
         NavigationManager._instance = None
         screen = ViewBestScoresScreen()
-        screen.original_all_scores = [
-            {"processor_model": "CPU-A", "platform": "linux",
-             "ops_per_second": 1000, "num_threads": 4, "timestamp": "2026-01-01"},
-            {"processor_model": "CPU-B", "platform": "darwin",
-             "ops_per_second": 2000, "num_threads": 8, "timestamp": "2026-01-02"},
-        ]
+        cpu_a = make_result(processor_model="CPU-A", platform="linux",
+                            ops_per_second=1000, num_threads=4, timestamp="2026-01-01 12:00:00")
+        cpu_b = make_result(processor_model="CPU-B", platform="darwin",
+                            ops_per_second=2000, num_threads=8, timestamp="2026-01-02 12:00:00")
+        screen.original_all_scores = [cpu_a, cpu_b]
         # current_data is different from original (simulating prior filter)
-        screen.current_data = [
-            {"processor_model": "CPU-A", "platform": "linux",
-             "ops_per_second": 1000, "num_threads": 4, "timestamp": "2026-01-01"},
-        ]
+        screen.current_data = [cpu_a]
         screen._update_table_with_scores = lambda data: None
         # Even though current_data only has CPU-A, filtering "darwin"
         # should work because it uses original_all_scores
         screen._filter_scores("darwin")
         assert len(screen.current_data) == 1
-        assert screen.current_data[0]["processor_model"] == "CPU-B"
+        assert screen.current_data[0].cpu_model == "CPU-B"
 
 
 class TestExportMenuScreen:

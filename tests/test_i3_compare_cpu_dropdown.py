@@ -95,15 +95,22 @@ class TestI3SelectWidgets:
 
 
 class TestI3CPUDropdownPopulation:
-    """Verify Select widgets are populated from benchmark data."""
+    """Verify Select widgets are populated from benchmark data.
+
+    R-03: the screen now sources CPU models from ``core.results`` typed
+    accessors (``unique_cpu_models(load_results())``), so these tests feed it
+    typed results instead of the fabricated FLAT dicts the old code read.
+    """
 
     def test_available_cpus_loaded_on_mount(self):
         """On mount should initialize available_cpus list."""
+        from factories import make_result
         from ui.screens.views.charts import CompareCPUScreen
-        with patch("ui.screens.views.charts._get_all_valid_scores") as mock_scores:
-            mock_scores.return_value = [
-                {"processor_model": "CPU A", "ops_per_second": 1000},
-                {"processor_model": "CPU B", "ops_per_second": 2000},
+
+        with patch("ui.screens.views.charts.load_results") as mock_load:
+            mock_load.return_value = [
+                make_result(processor_model="CPU A", ops_per_second=1000),
+                make_result(processor_model="CPU B", ops_per_second=2000),
             ]
             screen = CompareCPUScreen()
             # Simulate mount behavior
@@ -167,12 +174,16 @@ class TestI3CPUDropdownPopulation:
 
     def test_loading_display_hidden_after_load(self):
         """Loading display should be hidden after CPUs loaded."""
+        from factories import make_result
         from ui.screens.views.charts import CompareCPUScreen
+
         mock_loading = MagicMock()
         screen = CompareCPUScreen()
 
-        with patch("ui.screens.views.charts._get_all_valid_scores") as mock_scores:
-            mock_scores.return_value = [{"processor_model": "CPU X", "ops_per_second": 500}]
+        with patch("ui.screens.views.charts.load_results") as mock_load:
+            mock_load.return_value = [
+                make_result(processor_model="CPU X", ops_per_second=500)
+            ]
             screen.available_cpus = []
             screen.query_one = MagicMock(return_value=mock_loading)
             screen.load_available_cpus()

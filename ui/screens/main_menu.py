@@ -5,8 +5,9 @@ from textual.containers import Container
 # Import shared components to avoid circular imports
 from ui.shared import WowFactorHeader, RETRO_GRADIENT_COLORS, colorize_text_gradient
 
-# Import constants from core
-from core.benchmark import BENCHMARK_DIR
+# R-03 (audit C4): invalid-file counting goes through the typed ResultIndex
+# contract in core.results — no inline json scan, no hand-rolled schema check.
+from core.results import get_index
 
 from .base_screen import BaseScreen
 
@@ -56,25 +57,16 @@ class MainMenuScreen(BaseScreen):
             self.navigation.navigate_to("view_all_scores")
             event.stop() # Stop event propagation
         elif event.button.id == "clear_invalid_confirm":
-            # Check how many invalid files exist before showing confirmation
-            import os
-            if not os.path.exists(BENCHMARK_DIR):
-                invalid_count = 0
-            else:
-                # Count all JSON files and check which ones are invalid
-                import json
-                invalid_count = 0
-                for filename in os.listdir(BENCHMARK_DIR):
-                    if filename.endswith('.json'):
-                        try:
-                            with open(os.path.join(BENCHMARK_DIR, filename), 'r') as f:
-                                data = json.load(f)
-                                # Check if it has required fields
-                                if 'ops_per_second' not in data or 'system' not in data or 'processor_model' not in data.get('system', {}):
-                                    invalid_count += 1
-                        except (json.JSONDecodeError, KeyError):
-                            invalid_count += 1
-            self.navigation.navigate_to("clear_invalid_confirm", invalid_count=invalid_count)
+            # Count invalid + corrupt files via the typed index contract
+            # (R-03: replaces an inline json.load scan that hand-rolled the
+            # nested schema check; repeat clicks are now mtime-cached).
+            index = get_index()
+            index.refresh()
+            counts = index.counts()
+            self.navigation.navigate_to(
+                "clear_invalid_confirm",
+                invalid_count=counts.invalid + counts.corrupt,
+            )
             event.stop() # Stop event propagation
         elif event.button.id == "manage_profiles":
             from core.config import config_manager, BenchmarkProfile

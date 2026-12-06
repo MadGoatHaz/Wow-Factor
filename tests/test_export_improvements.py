@@ -23,11 +23,17 @@ def test_csv_export_via_core_exporter():
     print("Testing CSV export via core CsvExporter...")
 
     original_cwd = os.getcwd()
+    # R-03 (audit C4): fixtures use the REAL nested shape via the factory —
+    # the old flat dicts encoded the buggy shape core never produced.
+    from factories import make_result_dict
+
     sample_data = [
-        {"processor_model": "Intel Core i7-9700K", "platform": "Linux",
-         "ops_per_second": 123456789, "num_threads": 8, "timestamp": "2026-01-01 12:00"},
-        {"processor_model": "AMD Ryzen 7 5800X", "platform": "Linux",
-         "ops_per_second": 987654321, "num_threads": 16, "timestamp": "2026-01-02 12:00"},
+        make_result_dict(processor_model="Intel Core i7-9700K", platform="Linux",
+                         ops_per_second=123456789, num_threads=8,
+                         timestamp="2026-01-01 12:00:00"),
+        make_result_dict(processor_model="AMD Ryzen 7 5800X", platform="Linux",
+                         ops_per_second=987654321, num_threads=16,
+                         timestamp="2026-01-02 12:00:00"),
     ]
 
     try:

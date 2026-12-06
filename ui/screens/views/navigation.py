@@ -23,9 +23,11 @@ from ui.layout_utils import LayoutOptimizer
 
 # Import core functions for data access and formatting
 from core.benchmark import (
-    _get_all_valid_scores,
     format_large_number,
 )
+# R-03 (audit C4 / plan §5.2): typed result contract — this screen never reads
+# raw result dict keys again (enforced by tests/test_result_contract.py).
+from core.results import BenchmarkResult, filter_results, load_results
 
 from ..base_screen import BaseScreen
 
@@ -105,11 +107,13 @@ class ViewAllScoresScreen(BaseScreen):
         self.navigation.navigate_to("loading_overlay", message="Loading all scores...")
 
         try:
-            scores = _get_all_valid_scores()
+            # R-03: typed results via core.results (nested contract fixed once
+            # at the source; chronological order via the parsed timestamp).
+            results = load_results()
             # Dismiss the loading overlay
             self.navigation.go_back()
 
-            self.original_all_scores = sorted(scores, key=lambda x: x.get("timestamp", ""), reverse=True)
+            self.original_all_scores = sorted(results, key=lambda r: r.when, reverse=True)
             self.filtered_scores = list(self.original_all_scores)
             self.total_items = len(self.filtered_scores)
             self._calculate_pages()
@@ -132,11 +136,17 @@ class ViewAllScoresScreen(BaseScreen):
     def _update_table(self) -> None:
         """Update the table with current page data.
 
+        R-03 (audit V12): rows render through typed accessors
+        (``cpu_model``/``platform``/...) — the old flat ``score.get(...)`` reads
+        showed "Unknown"/"Unknown" on every row.
+
         Renders the slice of filtered scores for the current page,
         applies column width optimization, and notifies navigation.
         """
         table = self.query_one("#all_scores_table", DataTable)
-        table.clear()  # Clear existing data
+        # V8 (audit-verified): default clear() keeps columns; re-adding the
+        # same keys on every page change raised DuplicateKey. columns=True.
+        table.clear(columns=True)
 
         # Add columns
         table.add_column("Rank", key="rank")
@@ -151,31 +161,42 @@ class ViewAllScoresScreen(BaseScreen):
         end_idx = min(start_idx + self.page_size, self.total_items)
         page_data = self.filtered_scores[start_idx:end_idx]
 
-        for rank, score in enumerate(page_data, start=start_idx + 1):
+        for rank, result in enumerate(page_data, start=start_idx + 1):
             row_data = [
                 str(rank),
-                score.get("processor_model", "Unknown"),
-                score.get("platform", "Unknown"),
-                str(score.get("num_threads", 0)),
-                format_large_number(score.get("ops_per_second", 0)),
-                score.get("timestamp", "N/A"),
+                result.cpu_model or "Unknown",
+                result.platform or "Unknown",
+                str(result.num_threads),
+                format_large_number(result.ops_per_second),
+                result.timestamp or "N/A",
             ]
             table.add_row(*row_data)
 
         # Apply optimized column width calculation using single-pass O(n) algorithm
-        self._optimize_table_columns(table, page_data)
+        self._optimize_table_columns(table, page_data, start_rank=start_idx + 1)
 
         # Replace direct pagination info update with notification service
         self.navigation.notify(f"Showing page {self.current_page} of {self.total_pages}", type="info")
 
-    def _optimize_table_columns(self, table: DataTable, data: list) -> None:
+    def _optimize_table_columns(
+        self,
+        table: DataTable,
+        data: list[BenchmarkResult],
+        start_rank: int = 1,
+    ) -> None:
         """Apply optimized column width calculation using LayoutOptimizer.
 
         Uses single-pass O(n) algorithm instead of legacy O(n*m).
 
+        R-03: LayoutOptimizer reads rows by DataTable column key, so the typed
+        results are projected onto a view-model keyed identically to the table
+        columns (values from typed accessors only). The old code passed raw
+        dicts and silently read FLAT keys that never exist in the nested shape.
+
         Args:
             table: DataTable widget to update.
-            data: List of row dictionaries for width analysis.
+            data: List of typed results for width analysis.
+            start_rank: 1-based rank of the first row in ``data`` (pages).
         """
         # Define base column widths matching DEFAULT_WIDTHS in LayoutOptimizer
         base_widths = {
@@ -187,8 +208,23 @@ class ViewAllScoresScreen(BaseScreen):
             "timestamp": 19,
         }
 
+        # View-model rows: values come from typed accessors only.
+        view_rows = [
+            {
+                "rank": str(rank),
+                "processor_model": result.cpu_model,
+                "platform": result.platform,
+                "num_threads": str(result.num_threads),
+                "ops_per_second": format_large_number(result.ops_per_second),
+                "timestamp": result.timestamp,
+            }
+            for rank, result in enumerate(data, start=start_rank)
+        ]
+
         # Calculate optimized widths in single pass
-        calculated_widths = LayoutOptimizer.calculate_column_widths(data, base_widths, max_rows=200)
+        calculated_widths = LayoutOptimizer.calculate_column_widths(
+            view_rows, base_widths, max_rows=200
+        )
 
         # Apply calculated widths to table columns
         for col_key, width in calculated_widths.items():
@@ -326,28 +362,32 @@ class ViewAllScoresScreen(BaseScreen):
             event.stop()
 
     def _filter_scores(self, search_term: str) -> None:
-        """Filter scores based on search term.
+        """Filter results based on search term.
 
-        Searches across processor_model, platform, and timestamp fields.
-        Resets to full dataset when search_term is empty, resetting page to 1.
+        R-03 (audit DATA_CONTRACT): delegates to ``core.results.filter_results``,
+        which searches CPU model, platform, AND timestamp through the typed
+        accessors. The old flat field list (``["processor_model", "platform",
+        "timestamp"]`` read via ``score.get(field)``) never matched CPU or
+        platform because those keys live nested under ``system``.
+
+        Resets to the full dataset when search_term is empty, resetting page
+        to 1.
 
         Args:
             search_term: The text to search for.
         """
         if not search_term:
             self.filtered_scores = list(self.original_all_scores)
+            # R-03: restore the FULL dataset's counts too — the old reset
+            # left total_items at the last filter's count, so clearing the
+            # search rendered a single-row page instead of everything.
+            self.total_items = len(self.filtered_scores)
             self.current_page = 1
+            self._calculate_pages()
             self._update_table()
             return
 
-        search_lower = search_term.lower()
-        filtered = [
-            score for score in self.original_all_scores
-            if any(
-                str(score.get(field, "")).lower().find(search_lower) >= 0
-                for field in ["processor_model", "platform", "timestamp"]
-            )
-        ]
+        filtered = filter_results(self.original_all_scores, search_term)
         self.filtered_scores = filtered
         self.total_items = len(filtered)
         self.total_pages = (self.total_items + self.page_size - 1) // self.page_size if self.total_items > 0 else 1

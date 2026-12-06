@@ -19,6 +19,7 @@ project_root = os.path.dirname(os.path.dirname(__file__))
 sys.path.insert(0, project_root)
 
 from core.exporters import XmlExporter, YamlExporter
+from factories import make_result_dict
 
 
 # =============================================================================
@@ -27,15 +28,17 @@ from core.exporters import XmlExporter, YamlExporter
 
 def test_xml_export_valid_data():
     """Export valid benchmark scores and verify XML structure."""
+    # R-03 (audit C4): fixtures use the REAL nested shape via the factory —
+    # the old flat dicts encoded the buggy shape core never produced.
     scores = [
-        {
-            'processor_model': 'Intel Core i9-12900K',
-            'ops_per_second': 15432,
-            'timestamp': '2024-01-15T10:30:00',
-            'platform': 'Linux',
-            'processor_frequency': '5000 MHz',
-            'num_threads': 8
-        }
+        make_result_dict(
+            processor_model='Intel Core i9-12900K',
+            ops_per_second=15432,
+            timestamp='2024-01-15T10:30:00',
+            platform='Linux',
+            processor_frequency='5000 MHz',
+            num_threads=8,
+        )
     ]
 
     with tempfile.NamedTemporaryFile(suffix='.xml', delete=False) as tmp:
@@ -66,14 +69,14 @@ def test_xml_export_valid_data():
 def test_xml_export_special_characters():
     """Test escaping of < > & " ' characters."""
     scores = [
-        {
-            'processor_model': 'AMD Ryzen 9 Threadripper',
-            'ops_per_second': 20000,
-            'timestamp': "2024-01-15T10:30:00",
-            'platform': 'Linux',
-            'processor_frequency': '4800 MHz',
-            'num_threads': 16
-        }
+        make_result_dict(
+            processor_model='AMD Ryzen 9 Threadripper',
+            ops_per_second=20000,
+            timestamp="2024-01-15T10:30:00",
+            platform='Linux',
+            processor_frequency='4800 MHz',
+            num_threads=16,
+        )
     ]
 
     with tempfile.NamedTemporaryFile(suffix='.xml', delete=False) as tmp:
@@ -125,22 +128,22 @@ def test_xml_export_empty_list():
 def test_xml_file_creation():
     """Verify file is created with correct content."""
     scores = [
-        {
-            'processor_model': 'Test CPU',
-            'ops_per_second': 10000,
-            'timestamp': '2024-01-01T00:00:00',
-            'platform': 'Windows',
-            'processor_frequency': '3500 MHz',
-            'num_threads': 4
-        },
-        {
-            'processor_model': 'Another CPU',
-            'ops_per_second': 12000,
-            'timestamp': '2024-01-02T00:00:00',
-            'platform': 'macOS',
-            'processor_frequency': '4000 MHz',
-            'num_threads': 6
-        }
+        make_result_dict(
+            processor_model='Test CPU',
+            ops_per_second=10000,
+            timestamp='2024-01-01T00:00:00',
+            platform='Windows',
+            processor_frequency='3500 MHz',
+            num_threads=4,
+        ),
+        make_result_dict(
+            processor_model='Another CPU',
+            ops_per_second=12000,
+            timestamp='2024-01-02T00:00:00',
+            platform='macOS',
+            processor_frequency='4000 MHz',
+            num_threads=6,
+        ),
     ]
 
     with tempfile.NamedTemporaryFile(suffix='.xml', delete=False) as tmp:
@@ -180,14 +183,14 @@ def test_xml_file_creation():
 def test_yaml_export_valid_data():
     """Export valid benchmark scores and verify YAML structure."""
     scores = [
-        {
-            'processor_model': 'Intel Core i9-12900K',
-            'ops_per_second': 15432,
-            'timestamp': '2024-01-15T10:30:00',
-            'platform': 'Linux',
-            'processor_frequency': '5000 MHz',
-            'num_threads': 8
-        }
+        make_result_dict(
+            processor_model='Intel Core i9-12900K',
+            ops_per_second=15432,
+            timestamp='2024-01-15T10:30:00',
+            platform='Linux',
+            processor_frequency='5000 MHz',
+            num_threads=8,
+        )
     ]
 
     with tempfile.NamedTemporaryFile(suffix='.yaml', delete=False) as tmp:
@@ -222,16 +225,14 @@ def test_yaml_export_valid_data():
 def test_yaml_export_nested_data():
     """Test handling of nested score data structures."""
     scores = [
-        {
-            'system': {
-                'processor_model': 'AMD Ryzen 9 5950X',
-                'platform': 'Linux',
-                'processor_frequency': '4600 MHz'
-            },
-            'ops_per_second': 18000,
-            'timestamp': '2024-01-15T10:30:00',
-            'num_threads': 12
-        }
+        make_result_dict(
+            processor_model='AMD Ryzen 9 5950X',
+            platform='Linux',
+            processor_frequency='4600 MHz',
+            ops_per_second=18000,
+            timestamp='2024-01-15T10:30:00',
+            num_threads=12,
+        )
     ]
 
     with tempfile.NamedTemporaryFile(suffix='.yaml', delete=False) as tmp:
@@ -288,22 +289,22 @@ def test_yaml_export_empty_list():
 def test_yaml_file_creation():
     """Verify file is created with correct content."""
     scores = [
-        {
-            'processor_model': 'Test CPU A',
-            'ops_per_second': 10000,
-            'timestamp': '2024-01-01T00:00:00',
-            'platform': 'Windows',
-            'processor_frequency': '3500 MHz',
-            'num_threads': 4
-        },
-        {
-            'processor_model': 'Test CPU B',
-            'ops_per_second': 12000,
-            'timestamp': '2024-01-02T00:00:00',
-            'platform': 'macOS',
-            'processor_frequency': '4000 MHz',
-            'num_threads': 6
-        }
+        make_result_dict(
+            processor_model='Test CPU A',
+            ops_per_second=10000,
+            timestamp='2024-01-01T00:00:00',
+            platform='Windows',
+            processor_frequency='3500 MHz',
+            num_threads=4,
+        ),
+        make_result_dict(
+            processor_model='Test CPU B',
+            ops_per_second=12000,
+            timestamp='2024-01-02T00:00:00',
+            platform='macOS',
+            processor_frequency='4000 MHz',
+            num_threads=6,
+        ),
     ]
 
     with tempfile.NamedTemporaryFile(suffix='.yaml', delete=False) as tmp:

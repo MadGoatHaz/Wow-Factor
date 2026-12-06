@@ -11,6 +11,10 @@ from ui.shared import WowFactorHeader, RETRO_GRADIENT_COLORS, colorize_text_grad
 
 # Import core benchmark functions
 from core.benchmark import execute_single_benchmark_run, format_large_number
+# R-03 (plan §5.2): the completion payload is parsed through the typed
+# core.results contract — display fields come from typed accessors, never
+# hand-rolled ``result_data['system'][...]`` reads.
+from core.results import parse_result
 
 # Import validation layer
 from core.validation import Validation
@@ -230,9 +234,14 @@ class RunSingleBenchmarkScreen(BaseScreen):
         else:
             self.navigation.notify("Benchmark completed successfully!", type="success")
 
+        # R-03: parse the success payload through the typed contract. The
+        # interrupted/error branches above keep reading the raw payload — that
+        # is an error-message contract, not a benchmark-result record.
+        result = parse_result(result_data) if not message.interrupted else None
+
         if not message.interrupted:
             self.navigation.notify(
-                f"Benchmark complete: {format_large_number(message.result_data.get('ops_per_second', 0))} ops/sec",
+                f"Benchmark complete: {format_large_number(result.ops_per_second if result is not None else 0)} ops/sec",
                 type="SUCCESS"
             )
         self.query_one("#start_benchmark", Button).disabled = False
@@ -244,15 +253,15 @@ class RunSingleBenchmarkScreen(BaseScreen):
         except Exception:
             pass
 
-        if "total_operations" in result_data and not message.interrupted:
+        if result is not None:
             summary_text = (
-                f"[neon-green-rank]Total Operations: [green]{format_large_number(result_data['total_operations'])}[/green]\n"
-                f"[neon-green-rank]Operations Per Second: [green]{format_large_number(result_data['ops_per_second'])}[/green]\n"
-                f"[neon-green-rank]Duration: [green]{result_data['duration_seconds']:.2f}s[/green]\n"
-                f"[neon-green-rank]Threads: [green]{result_data.get('num_threads', 1)}[/green]\n"
-                f"[neon-green-rank]CPU: [green]{result_data['system']['processor_model']} @ {result_data['system']['processor_frequency']}[/green]\n"
-                f"[neon-green-rank]Platform: [green]{result_data['system']['platform']}[/green]\n"
-                f"[neon-green-rank]Results file: [blue]{result_data['file_path']}[/blue]"
+                f"[neon-green-rank]Total Operations: [green]{format_large_number(result.total_operations)}[/green]\n"
+                f"[neon-green-rank]Operations Per Second: [green]{format_large_number(result.ops_per_second)}[/green]\n"
+                f"[neon-green-rank]Duration: [green]{result.duration_seconds:.2f}s[/green]\n"
+                f"[neon-green-rank]Threads: [green]{result.num_threads}[/green]\n"
+                f"[neon-green-rank]CPU: [green]{result.cpu_model} @ {result.frequency}[/green]\n"
+                f"[neon-green-rank]Platform: [green]{result.platform}[/green]\n"
+                f"[neon-green-rank]Results file: [blue]{result.file_path}[/blue]"
             )
         else:
             summary_text = "[red]Benchmark failed or produced no results.[/red]"
@@ -266,17 +275,16 @@ class RunSingleBenchmarkScreen(BaseScreen):
         table = self.query_one("#result_table", DataTable)
         table.clear()
         table.add_columns("Metric", "Value")
-        if result_data and "total_operations" in result_data and not message.interrupted:
-            sys_info = result_data.get("system", {})
+        if result is not None:
             rows = [
-                ("Total Operations", format_large_number(result_data["total_operations"])),
-                ("Ops/Second", format_large_number(result_data["ops_per_second"])),
-                ("Duration", f"{result_data['duration_seconds']:.2f}s"),
-                ("Threads", str(result_data.get("num_threads", 1))),
-                ("CPU Model", sys_info.get("processor_model", "N/A")),
-                ("CPU Freq", sys_info.get("processor_frequency", "N/A")),
-                ("Platform", sys_info.get("platform", "N/A")),
-                ("Results File", result_data.get("file_path", "N/A")),
+                ("Total Operations", format_large_number(result.total_operations)),
+                ("Ops/Second", format_large_number(result.ops_per_second)),
+                ("Duration", f"{result.duration_seconds:.2f}s"),
+                ("Threads", str(result.num_threads)),
+                ("CPU Model", result.cpu_model or "N/A"),
+                ("CPU Freq", result.frequency or "N/A"),
+                ("Platform", result.platform or "N/A"),
+                ("Results File", result.file_path or "N/A"),
             ]
             for label, value in rows:
                 table.add_row(label, value)

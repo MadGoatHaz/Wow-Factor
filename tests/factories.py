@@ -28,17 +28,22 @@ never produced. The authoritative on-disk shape is **nested** — see
 ``core/benchmark.py::_get_all_valid_scores`` validates the nested contract:
 ``'ops_per_second' in data and 'system' in data and 'processor_model' in data['system']``.
 
-R-02 will introduce ``core/results.py`` with the real ``BenchmarkResult`` dataclass.
-``FactoryResult`` below mirrors that planned public API (``cpu_model``, ``platform``,
-``frequency``, ``when``, ``is_valid``, ``to_dict()``) so tests written against it keep
-working when R-02 lands; R-02 should re-point ``make_result()`` at the real type.
+``core/results.py`` (R-02) now provides the real :class:`BenchmarkResult`.
+``make_result()`` is re-pointed at it (as this module's R-00 note promised):
+it builds the nested dict via :func:`make_result_dict` and runs it through
+``core.results.parse_result`` — so every typed fixture in the suite is by
+construction a record the real parser accepts. The ``FactoryResult`` stand-in
+is deleted (audit C5: delete-or-wire); its accessor surface
+(``cpu_model``, ``platform``, ``frequency``, ``when``, ``is_valid``,
+``to_dict()``) is identical on the real type.
 """
 
 from __future__ import annotations
 
 import datetime
-from dataclasses import dataclass, field
-from typing import Any, Mapping
+from typing import Any
+
+from core.results import BenchmarkResult, parse_result
 
 # ---------------------------------------------------------------------------
 # Schema constants — the nested contract, asserted in one place.
@@ -115,71 +120,19 @@ def make_result_dict(
 
 
 # ---------------------------------------------------------------------------
-# make_result — typed, immutable, mirrors the planned core/results.py API
+# make_result — typed, immutable, the REAL core.results.BenchmarkResult
 # ---------------------------------------------------------------------------
 
 
-@dataclass(frozen=True)
-class FactoryResult:
-    """Frozen stand-in for the planned ``core.results.BenchmarkResult`` (R-02).
-
-    Exposes the same accessor surface the UI is supposed to use, so no test (and
-    later no screen) ever hand-rolls ``result["system"]["processor_model"]``.
-    """
-
-    timestamp: str
-    duration_seconds: float
-    total_operations: int
-    ops_per_second: float
-    num_threads: int
-    platform: str
-    processor_model: str
-    processor_frequency: str
-    file_path: str
-
-    # -- convenience accessors (the UI uses THESE, never dict keys) ----------
-
-    @property
-    def cpu_model(self) -> str:
-        return self.processor_model
-
-    @property
-    def frequency(self) -> str:
-        return self.processor_frequency
-
-    @property
-    def when(self) -> datetime.datetime:
-        """Parsed timestamp, for chronological sorting."""
-        return datetime.datetime.strptime(self.timestamp, TIMESTAMP_FORMAT)
-
-    @property
-    def is_valid(self) -> bool:
-        """True iff the record satisfies the nested contract core validates."""
-        return bool(self.ops_per_second) and bool(self.processor_model) and bool(self.platform)
-
-    def to_dict(self) -> dict:
-        """Back to the authoritative nested on-disk shape (exporters only)."""
-        return {
-            "timestamp": self.timestamp,
-            "duration_seconds": self.duration_seconds,
-            "total_operations": self.total_operations,
-            "ops_per_second": self.ops_per_second,
-            "num_threads": self.num_threads,
-            "system": {
-                "platform": self.platform,
-                "processor_model": self.processor_model,
-                "processor_frequency": self.processor_frequency,
-            },
-            "file_path": self.file_path,
-        }
-
-
-def make_result(**overrides: Any) -> FactoryResult:
-    """Build a typed :class:`FactoryResult` from ``make_result_dict`` overrides.
+def make_result(**overrides: Any) -> BenchmarkResult:
+    """Build a real :class:`core.results.BenchmarkResult` from overrides.
 
     Recognised override names are the keyword args of :func:`make_result_dict`
     (``platform``, ``processor_model``, ``ops_per_second``, ...). Unknown keys raise
     rather than being silently swallowed, so a typo cannot fabricate a flat record.
+    The dict is run through ``core.results.parse_result`` — the same gate the
+    screens use — so a fixture that does not parse is a test bug, not a silent
+    ``None``.
     """
     allowed = {
         "timestamp",
@@ -199,18 +152,12 @@ def make_result(**overrides: Any) -> FactoryResult:
             f"Allowed: {sorted(allowed)}"
         )
     record = make_result_dict(**overrides)
-    system: Mapping[str, Any] = record["system"]
-    return FactoryResult(
-        timestamp=record["timestamp"],
-        duration_seconds=record["duration_seconds"],
-        total_operations=record["total_operations"],
-        ops_per_second=record["ops_per_second"],
-        num_threads=record["num_threads"],
-        platform=system["platform"],
-        processor_model=system["processor_model"],
-        processor_frequency=system["processor_frequency"],
-        file_path=record["file_path"],
-    )
+    result = parse_result(record)
+    if result is None:  # pragma: no cover — defaults are always valid
+        raise ValueError(
+            f"make_result() overrides produced an unparseable record: {record!r}"
+        )
+    return result
 
 
 def make_results(count: int, *, cpu_model: str | None = None, **overrides: Any) -> list[FactoryResult]:

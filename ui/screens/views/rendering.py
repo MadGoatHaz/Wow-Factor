@@ -25,11 +25,19 @@ from core.benchmark import (
     get_best_score_per_machine,
     format_large_number,
 )
+# R-03 (audit C4 / plan §5.2): typed result contract — this screen never reads
+# raw result dict keys again (enforced by tests/test_result_contract.py).
+from core.results import BenchmarkResult, filter_results, parse_result
 
 from ..base_screen import BaseScreen
 
 if TYPE_CHECKING:
     from typing import List, Dict, Any
+
+#: Rank cell labels for the top three (plan §2.6: glyph + text, never color
+#: alone). Color-rank tokens land with the R-14 design-system pass; until then
+#: the medal is conveyed by the ▮ glyph and the ordinal text.
+RANK_LABELS = {1: "1ST ▮", 2: "2ND ▮", 3: "3RD ▮"}
 
 
 class ViewBestScoresScreen(BaseScreen):
@@ -76,27 +84,42 @@ class ViewBestScoresScreen(BaseScreen):
 
         try:
             scores = get_best_score_per_machine()
-            # Store the full unfiltered dataset for search filtering
-            self.original_all_scores = list(scores)
+            # R-03: parse through the typed core.results contract (the helper's
+            # dicts are nested; parse_result is the single schema-aware gate).
+            self.original_all_scores = [
+                parsed
+                for parsed in (parse_result(s) for s in scores)
+                if parsed is not None
+            ]
             # Dismiss the loading overlay
             self.navigation.go_back()
-            self._update_table_with_scores(scores)
+            self._update_table_with_scores(self.original_all_scores)
         except Exception as e:
             self.navigation.go_back()
             self._show_error_message()
 
-    def _update_table_with_scores(self, scores: list) -> None:
-        """Update the table with loaded scores and apply ranking styles.
+    def _update_table_with_scores(self, scores: list[BenchmarkResult]) -> None:
+        """Update the table with loaded results and apply ranking display.
 
-        Applies gold/silver/bronze styling to top 3 ranked entries.
+        R-03 (audit V3/V4): rows render through typed accessors
+        (``cpu_model``/``platform``/...) and the rank cell carries the medal
+        GLYPH + ordinal text. The old ``table.add_row(..., style=style)`` call
+        raised ``TypeError`` — ``DataTable.add_row`` has no ``style``
+        parameter — which crashed this screen during row rendering with any
+        real data, so Best Scores never opened at all. Color styling for the
+        medals arrives with the R-14 ``color-rank-*`` tokens.
+
         Uses single-pass O(n) column width optimization via LayoutOptimizer.
         Stores the unfiltered dataset in original_all_scores for search filtering.
 
         Args:
-            scores: List of benchmark result dictionaries.
+            scores: List of typed :class:`core.results.BenchmarkResult` rows.
         """
         table = self.query_one("#best_scores_table", DataTable)
-        table.clear()  # Clear existing data
+        # V8 (audit-verified): default clear() keeps columns; re-adding the
+        # same keys on every re-render (search, mode change) raised
+        # DuplicateKey. columns=True resets them.
+        table.clear(columns=True)
 
         # Store the full unfiltered dataset for search filtering
         # Only set on initial load; do not overwrite when called from _filter_scores
@@ -111,30 +134,20 @@ class ViewBestScoresScreen(BaseScreen):
         table.add_column("OPS/sec", key="ops_per_second")
         table.add_column("Timestamp", key="timestamp")
 
-        # Sort by ops_per_second descending
-        sorted_scores = sorted(scores, key=lambda x: x.get("ops_per_second", 0), reverse=True)
+        # Sort by ops_per_second descending (typed accessor, never dict keys)
+        sorted_scores = sorted(scores, key=lambda r: r.ops_per_second, reverse=True)
 
-        for rank, score in enumerate(sorted_scores, start=1):
+        for rank, result in enumerate(sorted_scores, start=1):
             row_data = [
-                str(rank),
-                score.get("processor_model", "Unknown"),
-                score.get("platform", "Unknown"),
-                str(score.get("num_threads", 0)),
-                format_large_number(score.get("ops_per_second", 0)),
-                score.get("timestamp", "N/A"),
+                RANK_LABELS.get(rank, str(rank)),
+                result.cpu_model or "Unknown",
+                result.platform or "Unknown",
+                str(result.num_threads),
+                format_large_number(result.ops_per_second),
+                result.timestamp or "N/A",
             ]
 
-            # Apply ranking styles
-            if rank == 1:
-                style = "gold"
-            elif rank == 2:
-                style = "silver"
-            elif rank == 3:
-                style = "bronze"
-            else:
-                style = ""
-
-            table.add_row(*row_data, style=style)
+            table.add_row(*row_data)
 
         self.current_data = sorted_scores
         # Apply optimized column width calculation using single-pass O(n) algorithm
@@ -145,14 +158,22 @@ class ViewBestScoresScreen(BaseScreen):
         """Show error message if data loading fails."""
         self.navigation.notify("Error loading scores. Please try again.", type="error")
 
-    def _optimize_table_columns(self, table: DataTable, data: list) -> None:
+    def _optimize_table_columns(
+        self, table: DataTable, data: list[BenchmarkResult]
+    ) -> None:
         """Apply optimized column width calculation using LayoutOptimizer.
 
         Uses single-pass O(n) algorithm instead of legacy O(n*m).
 
+        R-03: LayoutOptimizer reads rows by DataTable column key, so the typed
+        results are projected onto a view-model keyed identically to the table
+        columns. The old code passed the raw dicts and silently read FLAT keys
+        (``row.get("processor_model")``) that never exist in the nested shape,
+        so CPU/platform widths always fell back to their base values.
+
         Args:
             table: DataTable widget to update.
-            data: List of row dictionaries for width analysis.
+            data: List of typed results for width analysis.
         """
         # Define base column widths matching DEFAULT_WIDTHS in LayoutOptimizer
         base_widths = {
@@ -164,8 +185,23 @@ class ViewBestScoresScreen(BaseScreen):
             "timestamp": 19,
         }
 
+        # View-model rows: values come from typed accessors only.
+        view_rows = [
+            {
+                "rank": str(rank),
+                "processor_model": result.cpu_model,
+                "platform": result.platform,
+                "num_threads": str(result.num_threads),
+                "ops_per_second": format_large_number(result.ops_per_second),
+                "timestamp": result.timestamp,
+            }
+            for rank, result in enumerate(data, start=1)
+        ]
+
         # Calculate optimized widths in single pass
-        calculated_widths = LayoutOptimizer.calculate_column_widths(data, base_widths, max_rows=200)
+        calculated_widths = LayoutOptimizer.calculate_column_widths(
+            view_rows, base_widths, max_rows=200
+        )
 
         # Apply calculated widths to table columns
         for col_key, width in calculated_widths.items():
@@ -182,7 +218,11 @@ class ViewBestScoresScreen(BaseScreen):
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id == "export":
-            self.push_screen_override(ExportMenuScreen(self.current_data))
+            # R-03: current_data holds typed results; exporters consume the
+            # nested dict shape, so project through the blessed to_dict().
+            self.push_screen_override(
+                ExportMenuScreen([r.to_dict() for r in self.current_data])
+            )
             event.stop()
         elif event.button.id == "back_to_main_menu":
             self.action_go_back()
@@ -198,10 +238,16 @@ class ViewBestScoresScreen(BaseScreen):
             event.stop()
 
     def _filter_scores(self, search_term: str) -> None:
-        """Filter scores based on search term.
+        """Filter results based on search term.
 
-        Searches across processor_model, platform, and timestamp fields.
-        Resets to full dataset when search_term is empty, re-rendering the table.
+        R-03 (audit DATA_CONTRACT): delegates to ``core.results.filter_results``,
+        which searches CPU model, platform, AND timestamp through the typed
+        accessors. The old flat field list (``["processor_model", "platform",
+        "timestamp"]`` read via ``score.get(field)``) never matched CPU or
+        platform because those keys live nested under ``system``.
+
+        Resets to the full dataset when search_term is empty, re-rendering
+        the table.
 
         Args:
             search_term: The text to search for.
@@ -212,14 +258,7 @@ class ViewBestScoresScreen(BaseScreen):
             self._update_table_with_scores(self.current_data)
             return
 
-        search_lower = search_term.lower()
-        filtered = [
-            score for score in self.original_all_scores
-            if any(
-                str(score.get(field, "")).lower().find(search_lower) >= 0
-                for field in ["processor_model", "platform", "timestamp"]
-            )
-        ]
+        filtered = filter_results(self.original_all_scores, search_term)
         self.current_data = filtered
         # Re-update table with filtered data
         self._update_table_with_scores(filtered)
