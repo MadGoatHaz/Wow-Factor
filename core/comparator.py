@@ -60,8 +60,15 @@ class ResultsComparator:
     """
 
     def __init__(self, data_dir: str = "benchmark_results") -> None:
+        # FIX-CORPUS-ISOLATION: the constructor used to ``os.makedirs`` its
+        # data_dir — a read-only comparator silently CREATING the corpus
+        # directory was one of the write paths into the user's
+        # benchmark_results/ from tests (test_harness_all_paths constructs it
+        # with the CWD-relative default). Every reader here already handles a
+        # missing directory (get_available_results guards with os.path.exists,
+        # load_result catches OSError), so the side effect is removed: a
+        # comparator never creates anything.
         self.data_dir: str = data_dir
-        os.makedirs(data_dir, exist_ok=True)
 
     def get_available_results(self) -> list[str]:
         """Get list of available benchmark result files."""

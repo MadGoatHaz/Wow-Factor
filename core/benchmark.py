@@ -55,6 +55,68 @@ WARMUP_DURATION = 5.0  # Seconds for warmup and frequency monitoring
 #: by the warmup-inflating code path).
 RESULT_SCHEMA_VERSION = 2
 
+# ---------------------------------------------------------------------------
+# FIX-CORPUS-ISOLATION — test write-redirect guard
+# ---------------------------------------------------------------------------
+# ROOT CAUSE of the corpus-pollution defect (QA-FINAL-GATE, 2026-12-06):
+# ``BENCHMARK_DIR`` is a CWD-RELATIVE module constant and every mutation path
+# below resolved it directly, so ANY test that called ``save_benchmark_results``
+# / ``execute_single_benchmark_run`` / ``cleanup_invalid_scores`` without
+# repointing ``BENCHMARK_DIR`` wrote real records into the user's
+# ``benchmark_results/`` corpus (pytest runs from the project root). A single
+# QA run added 48 synthetic v2 records — which R-17's denominator fix scores
+# 1.08x-6.0x higher than v1, i.e. fabricated top-of-leaderboard "improvements".
+#
+# The fix is a guard INSTALLED BY THE TEST SUITE (tests/conftest.py): while a
+# guard is active, every corpus MUTATION (save, cleanup) that would resolve to
+# the guarded directory is redirected to a sandbox directory instead. A test
+# that repoints ``BENCHMARK_DIR`` at its OWN directory (every corpus fixture in
+# the suite does) is untouched by the guard — the guard only intercepts writes
+# that still resolve to the guarded corpus. Production never installs a guard,
+# so production writes go to ``BENCHMARK_DIR`` exactly as before.
+#
+# Detection is by RESOLVED PATH (realpath), not by attribute identity: a test
+# that chdirs (the ``test_comp_*`` suites) or that patches ``BENCHMARK_DIR`` to
+# an absolute path both keep their own target, because neither resolves to the
+# guarded corpus. A test that patches ``BENCHMARK_DIR`` AT the guarded corpus
+# is intercepted — nothing in the suite may write the user's data on purpose.
+#
+# The single global is set once at session start and cleared at session end;
+# worker threads (UI benchmark runs) only ever READ it, and a tuple assignment
+# is atomic under the GIL, so no lock is needed here.
+_write_guard: Optional[Tuple[str, str]] = None  # (guarded realpath, redirect dir)
+
+
+def set_results_write_guard(guarded_corpus: str, redirect_dir: str) -> None:
+    """Install the test-isolation write guard (see the block comment above).
+
+    Args:
+        guarded_corpus: the corpus directory that must NEVER be a write target
+            while the guard is active (compared by ``os.path.realpath``).
+        redirect_dir: where intercepted mutations go instead.
+    """
+    global _write_guard
+    _write_guard = (os.path.realpath(guarded_corpus), os.path.realpath(redirect_dir))
+
+
+def clear_results_write_guard() -> None:
+    """Remove the guard (production behavior: write to ``BENCHMARK_DIR``)."""
+    global _write_guard
+    _write_guard = None
+
+
+def _resolve_write_dir() -> str:
+    """The directory corpus MUTATIONS target right now.
+
+    ``BENCHMARK_DIR`` — except under an active guard whose guarded path equals
+    the resolved ``BENCHMARK_DIR``, in which case the guard's redirect dir wins.
+    """
+    if _write_guard is not None:
+        guarded, redirect = _write_guard
+        if os.path.realpath(BENCHMARK_DIR) == guarded:
+            return redirect
+    return BENCHMARK_DIR
+
 # Cache implementation
 _cache = OrderedDict()
 _CACHE_TTL = 300  # 5 minutes TTL
@@ -269,8 +331,15 @@ def _get_all_valid_scores() -> List[Dict]:
     if cached_result is not None:
         return cached_result
 
-    if not os.path.exists(BENCHMARK_DIR):
-        os.makedirs(BENCHMARK_DIR)
+    if not os.path.isdir(BENCHMARK_DIR):
+        # FIX-CORPUS-ISOLATION: a READ path must never CREATE the corpus
+        # directory. The old ``os.makedirs(BENCHMARK_DIR)`` here was a silent
+        # write side effect (and the only thing standing between a missing
+        # directory and a FileNotFoundError-free empty result). A missing
+        # directory is simply empty; caching [] keeps the old observable
+        # behavior for every caller.
+        _set_in_cache(cache_key, [])
+        return []
     scores = []
     for filename in [f for f in os.listdir(BENCHMARK_DIR) if f.endswith('.json')]:
         try:
@@ -311,13 +380,17 @@ def save_benchmark_results(
     """
     ops = stats.get('total_ops', 0)
     measured = duration if isinstance(duration, (int, float)) and not isinstance(duration, bool) else 0.0
+    # FIX-CORPUS-ISOLATION: mutations resolve through the guard, so under the
+    # test suite this never targets the user's corpus unless a test explicitly
+    # opted out of the guard (production: _write_guard is None -> BENCHMARK_DIR).
+    target_dir = _resolve_write_dir()
     logger.info("Saving benchmark results: %s ops/s, %.4f s measured, %d threads",
                 format_large_number(ops / measured) if measured > 0 else "0",
                 measured, num_threads)
-    os.makedirs(BENCHMARK_DIR, exist_ok=True)
+    os.makedirs(target_dir, exist_ok=True)
     timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     filename_ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-    json_filename = os.path.join(BENCHMARK_DIR, f"results_{filename_ts}.json")
+    json_filename = os.path.join(target_dir, f"results_{filename_ts}.json")
     cpu_model, cpu_freq, platform_name = get_cpu_info()
 
     # ---------------------------------------------------------------------
@@ -777,16 +850,20 @@ def get_unique_cpu_models() -> List[str]:
 
 
 def cleanup_invalid_scores() -> List[str]:
-    if not os.path.exists(BENCHMARK_DIR):
+    # FIX-CORPUS-ISOLATION: cleanup DELETES files — it is a mutation and
+    # resolves through the write guard like save_benchmark_results, so an
+    # unpatched test-suite call can never delete the user's corpus files.
+    target_dir = _resolve_write_dir()
+    if not os.path.exists(target_dir):
         return []
-    json_files = [f for f in os.listdir(BENCHMARK_DIR) if f.endswith('.json')]
+    json_files = [f for f in os.listdir(target_dir) if f.endswith('.json')]
     if not json_files:
         return []
 
     invalid_files = []
     for filename in json_files:
         try:
-            with open(os.path.join(BENCHMARK_DIR, filename), 'r') as f:
+            with open(os.path.join(target_dir, filename), 'r') as f:
                 data = json.load(f)
                 if ('ops_per_second' not in data or 'system' not in data
                         or 'processor_model' not in data.get('system', {})):
@@ -797,7 +874,7 @@ def cleanup_invalid_scores() -> List[str]:
     deleted_files = []
     for filename in invalid_files:
         try:
-            os.remove(os.path.join(BENCHMARK_DIR, filename))
+            os.remove(os.path.join(target_dir, filename))
             deleted_files.append(filename)
             logger.info("Deleted invalid score file: %s", filename)
         except OSError as e:

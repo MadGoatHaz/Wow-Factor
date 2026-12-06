@@ -230,3 +230,121 @@ def nested_results_corpus(tmp_path, monkeypatch):
     monkeypatch.setattr(benchmark, "_cache", type(benchmark._cache)())
     monkeypatch.setattr(results, "BENCHMARK_DIR", str(target))
     return target
+
+
+# ============================================================================
+# FIX-CORPUS-ISOLATION — the real corpus must NEVER be a test write target
+# ============================================================================
+# QA-FINAL-GATE (2026-12-06) found the suite WRITING REAL v2 RECORDS into
+# benchmark_results/ (48 synthetic records in one QA run). Root cause:
+# ``BENCHMARK_DIR`` is CWD-relative and pytest runs from the project root, so
+# every unpatched ``save_benchmark_results`` / ``execute_single_benchmark_run``
+# / ``cleanup_invalid_scores`` call hit the user's corpus — and R-17 scores v2
+# 1.08x-6.0x above v1, so the pollution masqueraded as top-of-leaderboard
+# "improvements". Two layers close this:
+#
+# 1. PREVENTION — ``core.benchmark``'s write-redirect guard (installed by the
+#    session fixture below) sends every corpus mutation that still resolves to
+#    the real corpus into a sandbox directory. Tests that repoint
+#    ``BENCHMARK_DIR`` at their OWN corpus (every fixture in the suite) are
+#    unaffected; production never installs the guard.
+# 2. DETECTION — the autouse fixture below snapshots the real corpus once per
+#    session and re-verifies after EVERY test: any added, deleted, modified,
+#    or directory-created change FAILS the offending test by name. The guard
+#    tests in ``tests/test_corpus_isolation_guard.py`` prove both layers bite.
+
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+#: The user's corpus — anchored to the PROJECT ROOT via ``__file__``, never to
+#: CWD, so the guard protects the same directory no matter where pytest runs.
+REAL_CORPUS = PROJECT_ROOT / "benchmark_results"
+
+
+def _corpus_snapshot(directory: Path) -> dict:
+    """Detectable-state snapshot of a results directory.
+
+    Captures existence, the full file set, and each file's (size, mtime_ns) —
+    enough to catch an added file, a deleted file, an in-place modification,
+    and a created/removed directory. Cheap enough to run after every test
+    (~4k stats); byte-level identity across full runs is verified separately
+    with sha256 manifests (work/scratch/corpus_manifest_*.txt).
+    """
+    if not directory.is_dir():
+        return {"exists": False, "files": {}}
+    files: dict[str, tuple[int, int]] = {}
+    for path in directory.rglob("*"):
+        if path.is_file():
+            try:
+                st = path.stat()
+            except OSError:  # vanished mid-snapshot — count it, don't crash
+                files[str(path.relative_to(directory))] = (-1, -1)
+                continue
+            files[str(path.relative_to(directory))] = (st.st_size, st.st_mtime_ns)
+    return {"exists": True, "files": files}
+
+
+def _corpus_diff(before: dict, after: dict) -> str:
+    """Human-readable diff for the guard failure message (bounded output)."""
+    if before == after:
+        return ""
+    lines = ["REAL CORPUS POLLUTED — benchmark_results/ changed during a test:"]
+    if before["exists"] != after["exists"]:
+        lines.append(f"  directory existence: {before['exists']} -> {after['exists']}")
+    b_files, a_files = before["files"], after["files"]
+    added = sorted(set(a_files) - set(b_files))
+    removed = sorted(set(b_files) - set(a_files))
+    modified = sorted(
+        name for name in set(a_files) & set(b_files)
+        if a_files[name] != b_files[name]
+    )
+    for name in added[:10]:
+        lines.append(f"  ADDED    {name}")
+    for name in removed[:10]:
+        lines.append(f"  DELETED  {name}")
+    for name in modified[:10]:
+        lines.append(f"  MODIFIED {name}")
+    total = len(added) + len(removed) + len(modified)
+    if total > 30:
+        lines.append(f"  ... {total} changes total, first 30 listed")
+    return "\n".join(lines)
+
+
+@pytest.fixture(scope="session")
+def corpus_write_guard(tmp_path_factory):
+    """Install the core write-redirect guard for the whole session.
+
+    Every corpus mutation that resolves to ``REAL_CORPUS`` is redirected to a
+    session sandbox; ``BENCHMARK_DIR`` repointed at any OTHER directory (the
+    suite's own corpus fixtures) keeps its target. Cleared at session end so a
+    later non-pytest run in the same interpreter is unaffected.
+    """
+    import core.benchmark as benchmark_mod
+
+    sandbox = tmp_path_factory.mktemp("corpus_guard") / "benchmark_results"
+    sandbox.mkdir(parents=True)
+    benchmark_mod.set_results_write_guard(str(REAL_CORPUS), str(sandbox))
+    baseline = _corpus_snapshot(REAL_CORPUS)
+    try:
+        yield {"baseline": baseline, "sandbox": str(sandbox)}
+    finally:
+        benchmark_mod.clear_results_write_guard()
+
+
+@pytest.fixture(autouse=True)
+def guard_real_corpus(corpus_write_guard):
+    """FAIL the test that polluted the real corpus (prevention + detection).
+
+    Autouse for every test: after each test, the corpus snapshot is compared
+    against the session baseline. A mismatch names this test and lists the
+    added/deleted/modified files — silent regression is impossible.
+    """
+    yield
+    after = _corpus_snapshot(REAL_CORPUS)
+    diff = _corpus_diff(corpus_write_guard["baseline"], after)
+    if diff:
+        pytest.fail(
+            f"{diff}\n"
+            "A test wrote into the user's benchmark_results/ corpus. Route "
+            "writes through a repointed BENCHMARK_DIR fixture (see "
+            "tests/test_corpus_isolation_guard.py) or the core write guard."
+        )
