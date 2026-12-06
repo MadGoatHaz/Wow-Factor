@@ -89,11 +89,22 @@ logger = logging.getLogger(__name__)
 #     and s2^2 are SAMPLE variances. Unifying on the sample estimator makes the
 #     number the user reads the same quantity the significance test used.
 #
-#  3. WHAT THE REST OF THE ENGINE ALREADY DOES. ``get_stats_for_cpu``,
-#     ``get_platform_summary`` and ``get_overall_statistics`` all already call
-#     ``statistics.stdev``. The population variant existed in exactly ONE
-#     place — the UI's private helper. Unifying on the sample estimator
-#     therefore changes one display and no engine consumer.
+#  3. WHAT THE REST OF THE ENGINE ALREADY DOES. ``get_stats_for_cpu`` and
+#     ``compare_cpu_profiles`` call ``statistics.stdev``. The population variant
+#     existed in exactly ONE place — the UI's private helper. Unifying on the
+#     sample estimator therefore changed one display.
+#
+#     CORRECTION (FIX-R3-01). The sentence above originally ended "…and no
+#     engine consumer", which was WRONG and hid a defect for a whole round.
+#     ``get_platform_summary``, ``get_overall_statistics`` and
+#     ``get_stats_per_cpu_model`` also called ``statistics.stdev`` — but each
+#     wrapped it as ``round(stdev(...), 2) if len(...) > 1 else 0``, so all
+#     three still emitted a fabricated ``0`` for a one-sample CPU. Unifying the
+#     DEFINITION is not the same as removing the fabrication: the ``else 0``
+#     sat OUTSIDE the function this block documents. All three now route
+#     through :func:`sample_std_dev` and return ``None``, and every renderer
+#     goes through :func:`format_std_dev` so the rule cannot be forgotten at a
+#     new call site.
 #
 # ``None`` means NOT COMPUTABLE, never zero: fewer than two samples carry no
 # degrees of freedom, so there is no spread to report. Callers must render an
@@ -110,6 +121,36 @@ def sample_std_dev(values) -> Optional[float]:
     if len(vals) < 2:
         return None
     return statistics.stdev(vals)
+
+
+#: FIX-R3-01 — the explicit "there is no number here" marker.
+#:
+#: A Std Dev column that prints ``0.0`` for a one-sample CPU is not a display
+#: detail: it asserts the machine is perfectly reproducible, which is the exact
+#: claim ``sample_std_dev`` was written to prevent. Every consumer renders this
+#: marker instead, so "unknown" is never drawn as "zero".
+NOT_COMPUTABLE_MARK = "—"
+
+
+def format_std_dev(value: Optional[float], spec: str = ",.1f") -> str:
+    """Render an engine standard deviation, or :data:`NOT_COMPUTABLE_MARK`.
+
+    FIX-R3-01 — the CLASS closure, not a third call-site patch.
+
+    ``dfad0bc`` unified the DEFINITION of std dev but left three producers
+    returning a fabricated ``0`` and four consumers defaulting a missing key to
+    ``0``. A ``None`` that reaches ``f"{value:,.1f}"`` raises ``TypeError``;
+    a ``None`` that reaches ``.get("std_dev", 0)`` becomes a lie. Routing every
+    renderer through this one helper means a future consumer cannot reintroduce
+    either failure by forgetting the rule.
+
+    Args:
+        value: the engine's value, or ``None`` for NOT COMPUTABLE.
+        spec: the ``format`` spec used when a number IS available.
+    """
+    if value is None:
+        return NOT_COMPUTABLE_MARK
+    return f"{value:{spec}}"
 
 
 #: FIX-D26 — the "flat" band for :meth:`AnalyticsEngine.detect_trend`, as a
@@ -280,14 +321,22 @@ class AnalyticsEngine:
             for s in platform_scores
         )
 
+        # FIX-R3-01: this method was one of THREE producers that still
+        # fabricated a zero spread. ``round(statistics.stdev(all_ops), 2)
+        # if len(all_ops) > 1 else 0`` wrote a literal ``0`` for a platform
+        # with a single run, which is the "perfectly reproducible" claim
+        # ``sample_std_dev`` exists to prevent. It now routes through the ONE
+        # definition and returns ``None`` (NOT COMPUTABLE) for n < 2.
+        platform_std_dev = sample_std_dev(all_ops)
+
         return {
             'platform': platform,
             'total_samples': len(platform_scores),
             'cpu_count': len(cpu_models_on_platform),
             'mean_ops': round(statistics.mean(all_ops), 2) if all_ops else 0,
             'median_ops': round(statistics.median(all_ops), 2) if all_ops else 0,
-            'std_dev': round(statistics.stdev(all_ops), 2)
-            if len(all_ops) > 1 else 0,
+            'std_dev': (round(platform_std_dev, 2)
+                        if platform_std_dev is not None else None),
             'min_ops': round(min(all_ops), 2) if all_ops else 0,
             'max_ops': round(max(all_ops), 2) if all_ops else 0,
             'cpu_models': list(cpu_models_on_platform)
@@ -736,6 +785,13 @@ class AnalyticsEngine:
             if 'system' in s and 'platform' in s['system']
         )
 
+        # FIX-R3-01: the second of the THREE producers that fabricated a zero
+        # spread (``... if len(all_ops) > 1 else 0``). A one-sample scale —
+        # which is what a user's FIRST v2 run creates — reported an overall
+        # standard deviation of exactly 0, i.e. "every run identical". Now it
+        # routes through the ONE definition and says NOT COMPUTABLE.
+        overall_std_dev = sample_std_dev(all_ops)
+
         return {
             'total_samples': len(scores),
             'cpu_model_count': len(cpu_models),
@@ -744,8 +800,8 @@ class AnalyticsEngine:
             if all_ops else 0,
             'overall_median_ops': round(statistics.median(all_ops), 2)
             if all_ops else 0,
-            'overall_std_dev': round(statistics.stdev(all_ops), 2)
-            if len(all_ops) > 1 else 0,
+            'overall_std_dev': (round(overall_std_dev, 2)
+                                if overall_std_dev is not None else None),
             'overall_min_ops': round(min(all_ops), 2) if all_ops else 0,
             'overall_max_ops': round(max(all_ops), 2) if all_ops else 0,
             'cpu_models': list(cpu_models),
@@ -824,6 +880,11 @@ class AnalyticsEngine:
             ]
             ops_values = [s['ops_per_second'] for s in model_scores]
             durations = [s['duration_seconds'] for s in model_scores]
+            # FIX-R3-01: the third of the THREE producers that fabricated a
+            # zero spread. This is the one the Insights CPU-stats table draws
+            # from, so a 1-sample CPU rendered "Std Dev 0.0" — a measured-
+            # looking zero for a machine that has only ever been measured once.
+            model_std_dev = sample_std_dev(ops_values)
 
             result[model] = {
                 'sample_count': len(model_scores),
@@ -832,8 +893,8 @@ class AnalyticsEngine:
                     if ops_values else 0,
                     'median': round(statistics.median(ops_values), 2)
                     if ops_values else 0,
-                    'std_dev': round(statistics.stdev(ops_values), 2)
-                    if len(ops_values) > 1 else 0,
+                    'std_dev': (round(model_std_dev, 2)
+                                if model_std_dev is not None else None),
                     'min': round(min(ops_values), 2)
                     if ops_values else 0,
                     'max': round(max(ops_values), 2)
@@ -863,22 +924,72 @@ class AnalyticsEngine:
         return dict(result)
 
     def detect_trends(self, scores: List[float]) -> Dict[str, Any]:
-        """Analyze scores to determine performance trends."""
+        """Analyze scores to determine performance trends.
+
+        Returns ``{'trend': <label>, 'change_rate': <float | None>}``.
+
+        FIX-R3-07 — a ZERO BASELINE no longer reads as "no change".
+
+        The old line was::
+
+            change_rate = ((last - first) / first * 100) if first != 0 else 0
+
+        so a series beginning at 0 collapsed to ``change_rate = 0``, which the
+        ``abs(change_rate) < 2`` band then labelled **stable**. A CPU that went
+        from 0 ops/sec to 1,000,000 ops/sec — the largest possible recovery —
+        was reported as ``{'trend': 'stable', 'change_rate': 0}``, i.e.
+        "perfectly flat", the same fabrication class as D-12 and D-14(b).
+
+        A percentage change from a zero baseline is genuinely UNDEFINED
+        (division by zero), so it is reported as ``None`` rather than invented
+        — for ANY series whose first sample is 0, including 0→0. The DIRECTION
+        is still well defined by the sign of ``last - first``, so it is computed
+        from that; only the magnitude is withheld. A 0→0 series therefore reads
+        ``{'trend': 'stable', 'change_rate': None}``: genuinely flat, but with
+        no percentage to quote.
+
+        Reachability, measured rather than assumed: the shipped corpus holds 3
+        zero-score records, but they sit at positions 489-491 of a 3935-record
+        series — mid-series, outside the most-recent sparkline window — so the
+        defect was LATENT on today's data, not active. It becomes active the
+        moment a run records 0 ops/sec at the head of a window, which the corpus
+        proves the writer can do.
+        """
         if len(scores) < 2:
             return {'trend': 'insufficient_data', 'change_rate': 0.0}
 
         first = scores[0]
         last = scores[-1]
-        change_rate = ((last - first) / first * 100) if first != 0 else 0
 
-        if abs(change_rate) < 2:
-            direction = 'stable'
-        elif change_rate > 0:
-            direction = 'improving'
+        if first == 0:
+            # Undefined magnitude; the direction still comes from the sign.
+            change_rate: Optional[float] = None
+            if last == 0:
+                direction = 'stable'
+            elif last > 0:
+                direction = 'improving'
+            else:
+                direction = 'degrading'
         else:
-            direction = 'degrading'
+            change_rate = (last - first) / first * 100
+            if abs(change_rate) < 2:
+                direction = 'stable'
+            elif change_rate > 0:
+                direction = 'improving'
+            else:
+                direction = 'degrading'
 
-        return {'trend': direction, 'change_rate': round(change_rate, 1)}
+        return {
+            'trend': direction,
+            'change_rate': (round(change_rate, 1)
+                            if change_rate is not None else None),
+            # Additive provenance: a consumer can tell "no change measured"
+            # from "no change computable" without re-deriving the baseline.
+            'change_rate_reason': (
+                None if change_rate is not None
+                else 'zero baseline — percentage change undefined'
+            ),
+        }
 
     def get_trend_visualization(self, scores: List[float]) -> str:
         """Generate a text-based sparkline visualization.

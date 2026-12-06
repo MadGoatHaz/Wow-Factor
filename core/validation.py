@@ -87,9 +87,18 @@ class Validation:
     #:    path), and the progress bar is determinate with ``total = 1``.
     #: 3. The statistical argument for ``>= 2`` (one sample has no variance) is
     #:    already handled honestly DOWNSTREAM: ``sample_std_dev`` returns
-    #:    ``None`` for ``n < 2`` and Insights renders "not computable" rather
-    #:    than inventing a zero. Nothing is wrong with the configuration, so
-    #:    there is no correctness reason to refuse it.
+    #:    ``None`` for ``n < 2``, and Insights renders that as an explicit
+    #:    "not computable" mark (``format_std_dev`` -> ``—``) rather than
+    #:    inventing a zero. Nothing is wrong with the configuration, so there
+    #:    is no correctness reason to refuse it.
+    #:
+    #:    FIX-R3-01 made this sentence TRUE. It was false when written: three
+    #:    engine producers (``get_platform_summary``,
+    #:    ``get_overall_statistics``, ``get_stats_per_cpu_model``) still wrapped
+    #:    ``statistics.stdev`` in ``... if len(...) > 1 else 0`` and both
+    #:    Insights tables defaulted the read to ``0``, so a one-sample scale
+    #:    painted "Std Dev 0.0". This comment is now enforced by
+    #:    ``tests/test_r3_regression_batch.py`` rather than by assertion.
     #: 4. Neither the config schema (``BenchmarkDefaults`` / ``validate_config``
     #:    only require "is a number") nor the Profiles screen bounds it, so the
     #:    ``>= 2`` floor existed nowhere except as an arbitrary asymmetry.

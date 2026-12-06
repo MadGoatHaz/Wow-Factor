@@ -226,17 +226,21 @@ class TestCPUInfo:
         result = bm.clean_cpu_model_name("Intel(R) Core(TM) i7-10700K CPU @ 3.80GHz")
         assert result == "Intel Core i7-10700K CPU"
 
-    def test_monitor_cpu_freq_loop_termination(self):
+    def test_monitor_cpu_freq_loop_termination(self, tmp_path):
         """FIX-D21: the deleted monitor left no queue contract behind.
 
         This test used to assert ``_monitor_cpu_freq`` pushed ``0.0`` into its
         queue on an immediate stop. The function and its queue are gone, so the
         honest assertion is that a stopped run neither saves nor hangs.
+
+        FIX-R3-06 (hermeticity): the target used to be the FIXED shared path
+        ``/tmp/kilo/test_worker_stop``, which survived across runs and was not
+        xdist-safe. ``tmp_path`` is per-test and per-worker.
         """
         stop_event = threading.Event()
         stop_event.set()
-        target = __import__("pathlib").Path("/tmp/kilo/test_worker_stop")
-        target.mkdir(parents=True, exist_ok=True)
+        target = tmp_path / "corpus"
+        target.mkdir()
         with patch.object(bm, "BENCHMARK_DIR", str(target)):
             with patch.object(bm, "WARMUP_DURATION", 0.2):
                 result = bm.execute_single_benchmark_run(

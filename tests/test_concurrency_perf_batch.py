@@ -536,35 +536,113 @@ class TestD09ScanIsOffTheUiThread:
         ):
             assert bm.warm_score_cache() == 0
 
-    async def test_analytics_screen_workers_warm_the_cache(self):
-        """The Insights worker calls the warm-up BEFORE delivering to the UI."""
-        import inspect
+    async def test_analytics_screen_workers_warm_the_cache_before_handoff(
+        self, monkeypatch
+    ):
+        """REPRO D-09: the warm-up runs BEFORE the UI hand-off, at RUNTIME.
+
+        REPLACES a source-text ordering check
+        (``src.index("warm_score_cache") <
+        src.index("call_from_thread(self._render_loaded")``). That asserted
+        about a FILE, not a program: it passed on code that never executed and
+        broke on any benign refactor that renamed or reflowed the call.
+
+        This records the ACTUAL order of the two events during a cold first
+        Insights open. Both screens import ``warm_score_cache`` INSIDE the
+        worker, so patching the module attribute is the seam they resolve
+        through at call time.
+        """
+        events: list[str] = []
+        real_warm = bm.warm_score_cache
+
+        def spy_warm():
+            events.append("warm")
+            return real_warm()
+
+        monkeypatch.setattr(bm, "warm_score_cache", spy_warm)
 
         import ui.screens.analytics as an
+        real_render = an.InsightsScreen._render_loaded
 
-        src = inspect.getsource(an.InsightsScreen._load_worker)
-        assert "warm_score_cache" in src, (
-            "InsightsScreen._load_worker must warm the analytics cache on the "
-            "worker thread, or the first open scans on the UI thread"
+        def spy_render(self, *args, **kwargs):
+            events.append("render")
+            return real_render(self, *args, **kwargs)
+
+        monkeypatch.setattr(an.InsightsScreen, "_render_loaded", spy_render)
+
+        bm._cache.clear()
+        import core.results as rm
+        rm._INDEXES.clear()
+
+        async with pilot_app(app=wowfactor_app()) as pilot:
+            await pilot.pause()
+            pilot.app.navigation.navigate_to("insights")
+            await pause_until(
+                pilot,
+                lambda: bool(
+                    pilot.app.screen.__class__.__name__ == "InsightsScreen"
+                    and getattr(pilot.app.screen, "_loaded", False)
+                ),
+                timeout_s=15.0,
+            )
+
+        assert "warm" in events, f"the worker never warmed the cache: {events}"
+        assert "render" in events, f"the screen never rendered: {events}"
+        assert events.index("warm") < events.index("render"), (
+            "the analytics cache was warmed AFTER the UI hand-off, so the "
+            f"engine scanned on the UI thread: {events}"
         )
-        # And it warms BEFORE handing the results to the UI thread. The error
-        # branch also calls ``call_from_thread``, so the handoff that matters is
-        # the one carrying ``_render_loaded``.
-        warm_at = src.index("warm_score_cache")
-        handoff_at = src.index("call_from_thread(self._render_loaded")
-        assert warm_at < handoff_at
+        bm._cache.clear()
 
-    async def test_charts_screen_workers_warm_the_cache(self):
-        """Compare's worker warms it too — ``action_compare`` has no worker."""
-        import inspect
+    async def test_charts_screen_workers_warm_the_cache_before_handoff(
+        self, monkeypatch
+    ):
+        """Compare's worker warms it too — ``action_compare`` has no worker.
+
+        Same runtime-ordering replacement as the Insights case above; the
+        source-text ``src.index`` ordering it replaces proved nothing.
+        """
+        events: list[str] = []
+        real_warm = bm.warm_score_cache
+
+        def spy_warm():
+            events.append("warm")
+            return real_warm()
+
+        monkeypatch.setattr(bm, "warm_score_cache", spy_warm)
 
         import ui.screens.views.charts as ch
+        real_render = ch.CompareCPUScreen._render_cpus
 
-        src = inspect.getsource(ch.CompareCPUScreen._load_worker)
-        assert "warm_score_cache" in src
-        warm_at = src.index("warm_score_cache")
-        handoff_at = src.index("call_from_thread(self._render_cpus")
-        assert warm_at < handoff_at
+        def spy_render(self, *args, **kwargs):
+            events.append("render")
+            return real_render(self, *args, **kwargs)
+
+        monkeypatch.setattr(ch.CompareCPUScreen, "_render_cpus", spy_render)
+
+        bm._cache.clear()
+        import core.results as rm
+        rm._INDEXES.clear()
+
+        async with pilot_app(app=wowfactor_app()) as pilot:
+            await pilot.pause()
+            pilot.app.navigation.navigate_to("compare")
+            await pause_until(
+                pilot,
+                lambda: bool(
+                    pilot.app.screen.__class__.__name__ == "CompareCPUScreen"
+                    and getattr(pilot.app.screen, "_results", None)
+                ),
+                timeout_s=15.0,
+            )
+
+        assert "warm" in events, f"the worker never warmed the cache: {events}"
+        assert "render" in events, f"the screen never rendered: {events}"
+        assert events.index("warm") < events.index("render"), (
+            "the analytics cache was warmed AFTER the UI hand-off, so the "
+            f"engine scanned on the UI thread: {events}"
+        )
+        bm._cache.clear()
 
     async def test_first_insights_open_does_not_scan_on_the_ui_thread(
         self, monkeypatch
@@ -650,7 +728,7 @@ class TestD21FrequencyMonitorIsGone:
             "the dead CPU-frequency monitor is still present"
         )
 
-    def test_execute_starts_no_frequency_monitor_thread(self):
+    def test_execute_starts_no_frequency_monitor_thread(self, tmp_path):
         """REPRO D-21: no thread may be spawned to poll psutil during a run."""
         spawned: list[str] = []
         real_thread = threading.Thread
@@ -662,8 +740,12 @@ class TestD21FrequencyMonitorIsGone:
                 spawned.append(name or str(target))
                 return super().start()
 
-        target = Path("/tmp/kilo/concurrency_probe/d21_tests")
-        target.mkdir(parents=True, exist_ok=True)
+        # FIX-R3-06 (hermeticity): this used to write to the FIXED shared path
+        # /tmp/kilo/concurrency_probe/d21_tests, so result files survived across
+        # runs and two xdist workers raced on one directory. tmp_path is
+        # per-test and per-worker.
+        target = tmp_path / "corpus"
+        target.mkdir()
         with patch.object(bm, "BENCHMARK_DIR", str(target)):
             with patch.object(bm, "WARMUP_DURATION", 0.2):
                 with patch.object(threading, "Thread", SpyThread):
@@ -704,21 +786,44 @@ class TestD21FrequencyMonitorIsGone:
         assert record["system"]["processor_frequency"]
 
     def test_frequency_is_a_post_run_system_reading_not_a_run_measurement(
-        self, tmp_path
+        self, tmp_path, monkeypatch
     ):
-        """``processor_frequency`` is documented as a system description.
+        """``processor_frequency`` IS what ``get_cpu_info()`` returned at save.
 
-        The honesty rule: the app must not imply it measured something it did
-        not. The field stays (it describes the SYSTEM, like ``platform`` and
-        ``processor_model``), but its provenance is now stated where it is
-        written.
+        REPLACES a source-text grep (``"AFTER the workload" in src``) that
+        proved nothing about behaviour: a comment could satisfy it while the
+        code measured something else entirely, and deleting the comment would
+        have failed a perfectly correct implementation.
+
+        This drives a REAL run and save with ``get_cpu_info`` stubbed to a
+        sentinel, then asserts the saved record carries EXACTLY that sentinel.
+        The frequency in the corpus is therefore a SYSTEM reading taken by the
+        saver — not a measurement of the run. Any future re-wiring to a run
+        measurement stops writing the sentinel and fails here.
         """
-        import inspect
+        sentinel = "9999.0MHz-SYNTHETIC"
 
-        src = inspect.getsource(bm.save_benchmark_results)
-        assert "AFTER the workload" in src or "after the workload" in src, (
-            "save must state that the frequency is read after the run"
+        def fake_cpu_info():
+            return ("Synthetic Probe CPU", sentinel, "SyntheticOS 1.0")
+
+        monkeypatch.setattr(bm, "get_cpu_info", fake_cpu_info)
+
+        target = tmp_path / "corpus"
+        target.mkdir()
+        with patch.object(bm, "BENCHMARK_DIR", str(target)):
+            with patch.object(bm, "WARMUP_DURATION", 0.2):
+                record = bm.execute_single_benchmark_run(
+                    duration=0.3, num_threads=1
+                )
+
+        assert record["system"]["processor_frequency"] == sentinel, (
+            "the recorded frequency is NOT the value get_cpu_info() returned "
+            "at save time, so it is not the post-run system reading it claims "
+            "to be"
         )
+        # And nothing in the record claims a MEASURED frequency.
+        assert "max_frequency" not in record
+        assert "max_frequency" not in record.get("system", {})
 
     def test_scores_are_unaffected_by_the_monitor_removal(self, tmp_path):
         """Requirement: D-21 must not alter the score formula."""

@@ -5,6 +5,8 @@ import csv
 import json
 import logging
 import os
+import threading
+import uuid
 from datetime import datetime, timezone
 from typing import List, Dict, Any, Tuple
 
@@ -25,6 +27,71 @@ EXPORT_DIR = paths.export_dir()
 EXPORT_FORMATS: Tuple[str, ...] = ("csv", "json", "xml", "yaml")
 
 
+# ===========================================================================
+# ONE EXPORT NAME PER EXPORT (FIX-R3-02)
+# ===========================================================================
+#
+# ``export_results`` built ``<prefix>_<YYYYmmdd_HHMMSS>.<ext>`` — SECOND
+# resolution and nothing else. Two exports of the same prefix inside one second
+# produced the SAME path, and the second ``os.replace`` silently REPLACED the
+# first: the user clicked Export twice, got one file, and the first payload was
+# gone with no trace.
+#
+# ``dfad0bc``/``2eb6189`` closed this for the CORPUS (``core.benchmark
+# ._next_result_filename`` adds ``_<pid>_<seq>``), but the export path was left
+# behind — the same defect class, fixed in one writer and not its sibling. The
+# Insights report builder (``ui/screens/analytics.py``) hand-rolled the same
+# second-resolution name and had the same hole.
+#
+# The shape deliberately mirrors the corpus fix:
+#
+#     <prefix>_<YYYYmmdd_HHMMSS>_<pid>_<seq>.<ext>
+#
+# * the timestamp prefix is unchanged and FIXED-WIDTH, so ``sorted()`` over the
+#   export directory is still chronological and old suffix-free exports
+#   interleave correctly with new ones;
+# * ``pid`` separates concurrent processes, ``seq`` separates exports inside one
+#   process, so two exports in the same second can no longer collide;
+# * a defensive existence check adds a uuid tail rather than ever overwriting a
+#   file that is already there, whatever the cause.
+_export_path_lock = threading.Lock()
+_export_path_seq = 0
+
+
+def unique_export_path(
+    dest_dir: str,
+    prefix: str,
+    ext: str,
+    moment: datetime | None = None,
+) -> str:
+    """A unique, chronologically sortable path for ONE export (FIX-R3-02).
+
+    Args:
+        dest_dir: directory the export will be written to (created on demand).
+        prefix: the caller's name prefix, e.g. ``"best_scores"``.
+        ext: file extension WITHOUT the leading dot.
+        moment: the instant to stamp. Defaults to now (local time, matching the
+            historical ``export_results`` behaviour).
+
+    Returns:
+        The full path. It is never a path an earlier export already occupies.
+    """
+    global _export_path_seq
+    with _export_path_lock:
+        _export_path_seq += 1
+        seq = _export_path_seq
+    if moment is None:
+        moment = datetime.now()
+    stamp = moment.strftime("%Y%m%d_%H%M%S")
+    base = f"{prefix}_{stamp}_{os.getpid()}_{seq:06d}"
+    os.makedirs(dest_dir, exist_ok=True)
+    candidate = os.path.join(dest_dir, f"{base}.{ext}")
+    if os.path.exists(candidate):
+        candidate = os.path.join(
+            dest_dir, f"{base}_{uuid.uuid4().hex}.{ext}")
+    return candidate
+
+
 def _exporters() -> Dict[str, Any]:
     """Format -> exporter class. Resolved lazily: the exporter classes are
     defined below this helper in the module."""
@@ -40,10 +107,16 @@ def export_results(
 ) -> str:
     """R-07: the ONE export path every screen calls (replaces DataExportMixin).
 
-    Writes ``<prefix>_<YYYYmmdd_HHMMSS>.<ext>`` into ``dest_dir`` (default
-    ``data/exports/`` — never the CWD) and returns the written path. Raises on
-    failure: callers surface the real exception, never ``except Exception:
-    pass`` (audit D23).
+    Writes ``<prefix>_<YYYYmmdd_HHMMSS>_<pid>_<seq>.<ext>`` into ``dest_dir``
+    (default ``data/exports/`` — never the CWD) and returns the written path.
+    Raises on failure: callers surface the real exception, never
+    ``except Exception: pass`` (audit D23).
+
+    FIX-R3-02: the name used to be ``<prefix>_<YYYYmmdd_HHMMSS>.<ext>`` with NO
+    process or sequence component, so two exports of the same prefix inside one
+    second resolved to the SAME path and the second ``os.replace`` silently
+    destroyed the first. The path now comes from :func:`unique_export_path`,
+    which mirrors the corpus writer's FIX-D20 rule — one export, one file.
 
     ``dest_dir`` resolves at CALL time (not def time) so tests can repoint
     :data:`EXPORT_DIR`.
@@ -56,12 +129,36 @@ def export_results(
     if dest_dir is None:
         dest_dir = EXPORT_DIR
     if timestamp is None:
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    os.makedirs(dest_dir, exist_ok=True)
-    filename = os.path.join(dest_dir, f"{prefix}_{timestamp}.{fmt}")
+        moment: datetime | None = None
+    else:
+        # An explicitly supplied stamp is honoured for the prefix, so a caller
+        # that pins time still gets a readable name — uniqueness is NOT
+        # delegated to the caller, which is what caused the collision.
+        moment = _parse_export_stamp(timestamp)
+    filename = unique_export_path(dest_dir, prefix, fmt, moment)
     _exporters()[fmt].export(results, filename)
     logger.info("export_results wrote %d record(s) to %s", len(results), filename)
     return filename
+
+
+def _parse_export_stamp(timestamp: str) -> datetime | None:
+    """Best-effort parse of a caller-supplied stamp; ``None`` on failure.
+
+    The historical ``timestamp`` argument was a ``%Y%m%d_%H%M%S`` string. It is
+    accepted so existing callers keep their readable prefix, but an unparseable
+    value degrades to "now" rather than raising — a bad stamp must not lose the
+    export, and it must not reintroduce the collision this function exists to
+    prevent (an unparseable stamp would otherwise collapse every call onto one
+    name).
+    """
+    for fmt in ("%Y%m%d_%H%M%S", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S"):
+        try:
+            return datetime.strptime(timestamp, fmt)
+        except (TypeError, ValueError):
+            continue
+    logger.warning(
+        "export stamp %r is not a recognised timestamp; using now()", timestamp)
+    return None
 
 
 def _yaml_scalar(value: Any) -> str:
@@ -127,6 +224,23 @@ def _build_metadata(source: str, record_count: int) -> Dict[str, Any]:
         'source': source,
         'record_count': record_count
     }
+
+
+def _csv_optional(value: Any) -> Any:
+    """A CSV cell for an OPTIONAL engine statistic (FIX-R3-01).
+
+    ``None`` means NOT COMPUTABLE — the engine returns it for a standard
+    deviation derived from fewer than two samples (see
+    :func:`core.analytics_engine.sample_std_dev`). Writing ``0`` there
+    fabricated a "perfectly reproducible" claim out of a single measurement,
+    which is the defect class ``dfad0bc`` closed for the engine and this closes
+    for the export path.
+
+    An EMPTY field is used rather than a text marker so the column keeps its
+    numeric type for spreadsheet consumers; the row's own ``Sample Count``
+    column states why there is nothing to measure.
+    """
+    return "" if value is None else value
 
 
 class XmlExporter:
@@ -355,7 +469,17 @@ class AnalyticsExporter:
         stats_per_model: Dict[str, Dict[str, float]],
         filepath: str
     ) -> None:
-        """Export statistics per CPU model to CSV format."""
+        """Export statistics per CPU model to CSV format.
+
+        FIX-R3-01: the ``Ops/Sec Std Dev`` column used to read
+        ``ops_stats.get('std_dev', 0)``, so a CPU measured only once was
+        exported with a std dev of ``0`` — a numeric cell asserting perfect
+        reproducibility from one sample. It now reads the engine's value
+        through :func:`_csv_optional`, which writes an EMPTY field for
+        ``None`` (NOT COMPUTABLE) rather than a fabricated zero. The column
+        stays numeric-typed for spreadsheet consumers; the adjacent
+        ``Sample Count`` column says why there is nothing to measure.
+        """
         # Sort by mean ops_per_second descending
         sorted_models = sorted(
             stats_per_model.items(),
@@ -388,7 +512,7 @@ class AnalyticsExporter:
                         stats.get('sample_count', 0),
                         ops_stats.get('mean', 0),
                         ops_stats.get('median', 0),
-                        ops_stats.get('std_dev', 0),
+                        _csv_optional(ops_stats.get('std_dev')),
                         ops_stats.get('min', 0),
                         ops_stats.get('max', 0),
                         duration_stats.get('mean', 0),
@@ -464,7 +588,15 @@ class AnalyticsExporter:
         rankings: List[Tuple[str, Dict]],
         filepath: str
     ) -> None:
-        """Export CPU model rankings to CSV format."""
+        """Export CPU model rankings to CSV format.
+
+        FIX-R3-01: ``Std Dev`` read ``stats.get('std_dev', 0)``. The rows come
+        from ``get_stats_for_cpu``, which has returned ``None`` for a
+        one-sample CPU since ``dfad0bc`` — so the ``0`` default never fired
+        TODAY, but it was one contract change away from fabricating a zero
+        spread in an exported ranking. It now reads through
+        :func:`_csv_optional`, which writes an empty field for NOT COMPUTABLE.
+        """
         # Sort by mean descending (rankings should be ordered by performance)
         sorted_rankings = sorted(
             rankings,
@@ -492,7 +624,7 @@ class AnalyticsExporter:
                         rank, model_name,
                         stats.get('mean', 0),
                         stats.get('median', 0),
-                        stats.get('std_dev', 0),
+                        _csv_optional(stats.get('std_dev')),
                         stats.get('min', 0),
                         stats.get('max', 0),
                         stats.get('count', 0)

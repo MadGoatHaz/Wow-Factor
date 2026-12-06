@@ -914,12 +914,31 @@ class TestS10S14UnguardedQueries:
         assert errors == []
 
     def test_goto_on_mount_is_guarded(self):
-        import inspect
+        """FIX-S10 behaviourally: ``on_mount`` survives an UNCOMPOSED modal.
+
+        REPLACES ``assert "NoMatches" in src or "try" in src`` — which passed
+        with ANY ``try`` block anywhere in the method, including one guarding
+        unrelated code, and said nothing about whether the focus was guarded.
+
+        This asserts the premise (the focus target is genuinely absent before
+        composition, so ``query_one`` can only raise) and then the contract
+        (``on_mount`` must not propagate it). Pre-fix the unguarded
+        ``query_one`` raised ``NoMatches`` out of the mount handler; post-fix it
+        returns.
+        """
+        from textual.css.query import NoMatches
+        from textual.widgets import Input
 
         from ui.screens.goto import GotoPageModal
 
-        src = inspect.getsource(GotoPageModal.on_mount)
-        assert "NoMatches" in src or "try" in src
+        modal = GotoPageModal(total_pages=10)
+
+        # The premise: uncomposed, the focus target does not exist.
+        with pytest.raises(NoMatches):
+            modal.query_one("#goto_input", Input)
+
+        # The contract: the mount handler swallows it instead of propagating.
+        modal.on_mount()  # must not raise
 
     @pytest.mark.asyncio
     async def test_export_done_after_pop_does_not_raise(self):
@@ -1007,22 +1026,72 @@ class TestS13ThreadScalingDisclosesTheCap:
                     if "1 thread(s)" in r or "2 thread(s)" in r]
         assert all("cap" not in r for r in unmarked)
 
-    def test_real_corpus_does_carry_beyond_cap_records(self):
-        """The claim is about the user's data, not a hypothetical."""
+    @pytest.mark.asyncio
+    async def test_beyond_cap_rows_are_marked_on_a_synthetic_corpus(
+        self, tmp_path, monkeypatch
+    ):
+        """The S-13 marking is about the CODE, not about today's corpus.
+
+        REPLACES a test that read the user's LIVE ``benchmark_results/`` and
+        asserted ``over > 0``. That was a latent test-rot bomb: it passed only
+        while the corpus happened to hold beyond-cap records, and would have
+        failed the suite the moment the corpus was ever cleaned, rotated or
+        restored on another machine — for reasons having nothing to do with
+        S-13.
+
+        This builds its own corpus with a beyond-cap record, so the assertion
+        is about the marking logic and holds wherever it runs.
+        """
         import multiprocessing
-        import re
+
+        import core.benchmark as bm
+        import core.results as rm
 
         cap = multiprocessing.cpu_count()
-        corpus = PROJECT_ROOT / "benchmark_results"
-        if not corpus.is_dir():
-            pytest.skip("corpus not present")
-        over = 0
-        pattern = re.compile(r'"num_threads"\s*:\s*(\d+)')
-        for path in corpus.glob("*.json"):
-            match = pattern.search(path.read_text(errors="replace"))
-            if match and int(match.group(1)) > cap:
-                over += 1
-        assert over > 0, "expected beyond-cap records in the real corpus"
+        corpus = tmp_path / "benchmark_results"
+        corpus.mkdir()
+        for i, threads in enumerate((cap, cap + 1, cap + 96)):
+            (corpus / f"results_t{threads}.json").write_text(
+                json.dumps({
+                    "timestamp": f"2026-01-0{i + 1} 12:00:00",
+                    "duration_seconds": 1.0,
+                    "total_operations": 1_000_000,
+                    "ops_per_second": 1_000_000.0,
+                    "num_threads": threads,
+                    "system": {"platform": "Linux",
+                               "processor_model": "Probe CPU",
+                               "processor_frequency": "3.7GHz"},
+                    "file_path": f"benchmark_results/results_t{threads}.json",
+                }),
+                encoding="utf-8",
+            )
+
+        monkeypatch.setattr(bm, "BENCHMARK_DIR", str(corpus))
+        monkeypatch.setattr(bm, "_cache", type(bm._cache)())
+        monkeypatch.setattr(rm, "BENCHMARK_DIR", str(corpus))
+        rm._INDEXES.clear()
+
+        from ui.screens.analytics import InsightsScreen
+        from tests.conftest import pilot_app
+
+        try:
+            async with pilot_app(screen=InsightsScreen) as pilot:
+                screen = pilot.app.screen
+                screen._results = rm.load_results()
+                screen._render_stats()
+                await pilot.pause()
+                table = screen.query_one("#reliability_table")
+                rows = [str(table.get_row_at(i))
+                        for i in range(table.row_count)]
+        finally:
+            rm._INDEXES.clear()
+
+        scaling = [r for r in rows if "Thread scaling" in r]
+        marked = [r for r in scaling if "cap" in r]
+        assert marked, f"no beyond-cap row is marked: {scaling}"
+        unmarked = [r for r in scaling
+                    if "1 thread(s)" in r or f"{cap} thread(s)" in r]
+        assert all("cap" not in r for r in unmarked)
 
 
 # ==========================================================================
@@ -1036,16 +1105,62 @@ class TestDisprovedGuards:
     re-introduces the defect is caught rather than re-discovered.
     """
 
-    def test_s02_trend_panes_reuse_instead_of_remove_and_readd(self):
-        import inspect
+    @pytest.mark.asyncio
+    async def test_s02_surviving_panes_are_reused_not_removed_and_readded(
+        self, monkeypatch
+    ):
+        """The reuse path, OBSERVED at runtime rather than grepped from source.
 
+        REPLACES ``assert "if pane_id in mounted" in src`` — a source literal
+        that any rename broke and that proved nothing about behaviour. The
+        runtime test beside this one already proves the outcome (no
+        DuplicateIds across a vanish-and-return); this one proves the MECHANISM
+        that produces it, so a revert of the reuse path fails here even if the
+        outcome happens to survive.
+
+        A re-render over an UNCHANGED corpus must not remove the panes it is
+        about to re-add: removal is what re-opened the DuplicateIds class the
+        close-out fixed.
+        """
+        from unittest.mock import patch
+
+        from tests.conftest import pilot_app
+        from tests.factories import make_result
         from ui.screens.analytics import InsightsScreen
 
-        src = inspect.getsource(InsightsScreen._render_trends)
-        # The reuse path is what makes re-entrancy safe; removing it would
-        # re-open the DuplicateIds class the close-out fixed.
-        assert "if pane_id in mounted" in src
-        assert "remove_pane" in src, "genuine removal must still happen"
+        records = [
+            make_result(processor_model="Alpha CPU",
+                        timestamp=f"2026-01-0{d} 12:00:00",
+                        ops_per_second=1_000_000 + d,
+                        duration_seconds=1.0,
+                        total_operations=1_000_000 + d)
+            for d in range(1, 6)
+        ]
+
+        removals: list[str] = []
+
+        async with pilot_app(screen=InsightsScreen) as pilot:
+            screen = pilot.app.screen
+            screen._results = list(records)
+            screen._render_trends()
+            await pilot.pause()
+
+            tabs = screen.query_one("#trend_tabs")
+            real_remove = tabs.remove_pane
+
+            def spy_remove(pane_id):
+                removals.append(str(pane_id))
+                return real_remove(pane_id)
+
+            with patch.object(tabs, "remove_pane", spy_remove):
+                # Same corpus, second render: every pane already exists.
+                screen._render_trends()
+                await pilot.pause()
+
+        assert removals == [], (
+            "a re-render over an unchanged corpus removed panes it then "
+            f"re-added — the reuse-in-place path regressed: {removals}"
+        )
 
     @pytest.mark.asyncio
     async def test_s02_vanish_and_return_across_renders(self):

@@ -60,6 +60,7 @@ scales apart instead of mixing them silently.
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import threading
@@ -68,6 +69,8 @@ from datetime import datetime
 from typing import Any, Iterable, Mapping
 
 from core import paths
+
+logger = logging.getLogger(__name__)
 
 #: Default results directory. FIX-D01 (DATA-INTEGRITY): anchored to the
 #: PACKAGE ROOT via core.paths, not to ``os.getcwd()`` — launching the app from
@@ -367,7 +370,33 @@ def _coerce_optional_seconds(value: Any) -> float | None:
 
 #: The single error contract for reading a corpus file. Exported so tests and
 #: callers can assert on the SAME tuple the reader uses.
-CORPUS_READ_ERRORS: tuple[type[BaseException], ...] = (OSError, ValueError)
+#:
+#: FIX-R3-05 — the tuple was ``(OSError, ValueError)``, which did NOT cover
+#: everything ``json.loads`` can raise. Probed at runtime
+#: (work/scratch/r3/probe_r304_305_307.py): a corpus file of 100,000 nested
+#: arrays makes ``json.loads`` raise ``RecursionError: Stack overflow``, and
+#: ``RecursionError`` is a ``RuntimeError`` — neither an ``OSError`` nor a
+#: ``ValueError``. It escaped :func:`read_result_file`, escaped
+#: ``core.benchmark.scan_results``, and aborted the WHOLE corpus load over one
+#: pathological file. ``MemoryError`` (a file large enough to exhaust the
+#: allocator, or a ``str`` that cannot be allocated) had the same escape.
+#:
+#: Both are now inside the contract, so the documented "NEVER raises" guarantee
+#: actually holds. They are listed EXPLICITLY rather than folded into a bare
+#: ``Exception``: the reader must stay narrow enough that a programming error
+#: in the caller is still visible, and wide enough that no data-dependent
+#: failure can reach it.
+CORPUS_READ_ERRORS: tuple[type[BaseException], ...] = (
+    OSError,
+    ValueError,
+    RecursionError,
+    MemoryError,
+)
+
+#: Error reason for a file that could be read and decoded but not turned into
+#: a payload (FIX-R3-05). Distinct from ``not-json``: the bytes may be
+#: perfectly valid JSON, simply too deep or too large to parse here.
+CORPUS_READ_ERROR_UNPARSEABLE = "unparseable"
 
 #: Filename prefix every record written by ``core.benchmark.save_benchmark_results``
 #: carries (``results_<stamp>[_pid_seq].json``). FIX-D24(a): the destructive
@@ -397,11 +426,15 @@ def read_result_file(path: str) -> tuple[Any, str | None]:
       answered by :func:`is_valid_result` / :func:`parse_result`);
     * ``(None, "<reason>")`` — the file could not be read or parsed. The
       reason is a short human-readable string naming the failure class
-      (``unreadable`` / ``not-json`` / ``not-utf8``), never a traceback.
+      (``unreadable`` / ``not-json`` / ``not-utf8`` / ``unparseable``), never a
+      traceback.
 
     Callers must treat a non-``None`` error as "skip this file" (or, for the
     cleanup path, "this file is corrupt") — they must never re-raise it, which
     is exactly what made three readers disagree before this function existed.
+
+    FIX-R3-05: "NEVER raises" now covers ``RecursionError`` and ``MemoryError``
+    as well as ``OSError``/``ValueError`` — see :data:`CORPUS_READ_ERRORS`.
     """
     try:
         with open(path, "r", encoding="utf-8") as handle:
@@ -412,13 +445,23 @@ def read_result_file(path: str) -> tuple[Any, str | None]:
         # a JSON syntax error (caught by the first test run of this function).
         return None, "not-utf8"
     except CORPUS_READ_ERRORS:
-        # PermissionError, FileNotFoundError, IsADirectoryError, …
+        # PermissionError, FileNotFoundError, IsADirectoryError, … and — since
+        # FIX-R3-05 — a read() that cannot allocate the string.
         return None, "unreadable"
     try:
         return json.loads(raw), None
     except ValueError:
         # json.JSONDecodeError is a ValueError.
         return None, "not-json"
+    except (RecursionError, MemoryError) as exc:
+        # FIX-R3-05. The bytes decoded fine; the PARSE could not complete.
+        # Probed: 100k nested arrays -> RecursionError("Stack overflow"), which
+        # is a RuntimeError and used to escape this function and then
+        # scan_results, losing the entire corpus load over one file.
+        logger.warning(
+            "Could not parse %s: %s (%s)", path, type(exc).__name__, exc
+        )
+        return None, CORPUS_READ_ERROR_UNPARSEABLE
 
 
 def iter_result_files(directory: str) -> list[str]:

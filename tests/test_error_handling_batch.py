@@ -148,11 +148,53 @@ class TestD06ReaderAgreement:
             _restore(locked)
 
     def test_read_result_file_is_the_single_contract(self):
-        """The exported tuple is what every reader is measured against."""
-        assert results.CORPUS_READ_ERRORS == (OSError, ValueError)
+        """The exported tuple is what every reader is measured against.
+
+        FIX-R3-05 widened this tuple. It used to be ``(OSError, ValueError)``,
+        which did not cover everything ``json.loads`` can raise: a corpus file
+        of 100,000 nested arrays makes it raise ``RecursionError`` (a
+        ``RuntimeError``), which escaped the reader AND ``scan_results``, losing
+        the whole corpus load over one pathological file. ``MemoryError`` had
+        the same escape. The assertion below now pins the WIDENED contract and
+        the reason each class is in it.
+        """
+        assert results.CORPUS_READ_ERRORS == (
+            OSError, ValueError, RecursionError, MemoryError,
+        )
         # UnicodeDecodeError and PermissionError are both inside it.
         assert issubclass(UnicodeDecodeError, ValueError)
         assert issubclass(PermissionError, OSError)
+        # FIX-R3-05: the two classes that used to escape it.
+        assert issubclass(RecursionError, RuntimeError)
+        assert not issubclass(RecursionError, (OSError, ValueError))
+        assert not issubclass(MemoryError, (OSError, ValueError))
+
+    def test_pathological_corpus_file_does_not_abort_the_scan(self, corpus):
+        """FIX-R3-05: one deeply-nested file must not lose the whole corpus.
+
+        TEETH: reproduced pre-fix — ``scan_results`` raised
+        ``RecursionError: Stack overflow (used 8152 kB)`` and returned NOTHING,
+        so a single hand-placed file blanked Insights entirely.
+        """
+        (corpus / "results_deep.json").write_text(
+            "[" * 100_000 + "]" * 100_000, encoding="utf-8"
+        )
+        (corpus / "results_ok.json").write_text(
+            json.dumps(_valid_record(processor_model="SURVIVOR CPU")),
+            encoding="utf-8",
+        )
+
+        payload, error = results.read_result_file(
+            str(corpus / "results_deep.json"))
+        assert payload is None
+        assert error == results.CORPUS_READ_ERROR_UNPARSEABLE
+
+        scores, problems = results.scan_results(str(corpus))
+        # The fixture's own valid record plus the survivor: the pathological
+        # file is skipped, NOT allowed to take the rest of the corpus with it.
+        assert len(scores) == 2, scores
+        reasons = dict(problems)
+        assert reasons.get("results_deep.json") == "unparseable"
 
     async def test_compare_screen_survives_a_non_utf8_corpus_file(self, corpus):
         """``ChartsScreen.action_compare`` runs with NO worker at all, so a

@@ -45,6 +45,16 @@ def _write_corpus(tmp_path, monkeypatch, records):
     return target
 
 
+def _plain(widget) -> str:
+    """The text a Static widget was WRITTEN, visibility-independent.
+
+    ``render()`` reflects the current CSS state, so a widget hidden by a class
+    rule would read as empty; ``_Static__content`` is what was set.
+    """
+    value = getattr(widget, "_Static__content", None)
+    return value if isinstance(value, str) else ""
+
+
 # ===========================================================================
 # Item 2 — physically impossible scores are MARKED, never mutated
 # ===========================================================================
@@ -400,15 +410,39 @@ class TestCapabilitySurfacing:
             assert note.display is True
             assert pilot.app._exception is None
 
-    def test_both_surfaces_share_one_source(self):
-        """Settings and Run cannot drift: both call the same function."""
-        import inspect
+    @pytest.mark.asyncio
+    async def test_both_surfaces_paint_the_same_sentence(self, tmp_path,
+                                                         monkeypatch):
+        """Settings and Run cannot drift: both PAINT the same sentence.
 
-        from ui.screens import benchmark as bench_mod
-        from ui.screens import settings as settings_mod
+        REPLACES a source grep (``"capability_summary()" in
+        inspect.getsource(module)``) that proved only that the NAME appears
+        somewhere in each file — a dead import, a comment, or a call whose
+        result is thrown away would all have satisfied it.
 
-        assert "capability_summary()" in inspect.getsource(bench_mod)
-        assert "capability_summary()" in inspect.getsource(settings_mod)
+        This mounts both screens and compares what they actually RENDER. If
+        either surface stopped sourcing the sentence, the two texts diverge and
+        this fails.
+        """
+        from core.capabilities import capability_summary
+        from ui.screens.benchmark import BenchmarkScreen
+        from ui.screens.settings import SettingsScreen
+
+        _write_corpus(tmp_path, monkeypatch, [])
+
+        async with pilot_app(screen=BenchmarkScreen()) as pilot:
+            run_note = _plain(pilot.app.screen.query_one("#workload_note"))
+
+        async with pilot_app(screen=SettingsScreen()) as pilot:
+            settings_note = _plain(
+                pilot.app.screen.query_one("#capability_display"))
+
+        assert run_note == capability_summary(), run_note
+        assert settings_note == capability_summary(), settings_note
+        assert run_note == settings_note, (
+            "the two surfaces disagree about the workload: "
+            f"run={run_note!r} settings={settings_note!r}"
+        )
 
 
 # ===========================================================================

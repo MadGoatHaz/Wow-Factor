@@ -53,7 +53,11 @@ from textual.widgets import Button, DataTable, Footer, Static
 from textual.widgets import TabbedContent, TabPane
 from textual_plotext import PlotextPlot
 
-from core.analytics_engine import AnalyticsEngine
+from core.analytics_engine import (
+    AnalyticsEngine,
+    NOT_COMPUTABLE_MARK,
+    format_std_dev,
+)
 from core.benchmark import (
     get_score_distribution,
     get_score_distribution_exclusions,
@@ -409,13 +413,24 @@ class InsightsScreen(BaseScreen):
         if "error" in overall:
             table.add_row("Status", overall["error"])
         else:
+            # FIX-R3-01: the engine reports ``overall_std_dev = None`` for a
+            # scale it cannot measure a spread on (fewer than two samples —
+            # which is what a user's FIRST v2 run produces). The old read was
+            # ``f"{overall.get('overall_std_dev', 0):,.2f}"``, which painted
+            # "0.00" and asserted the whole corpus was perfectly reproducible.
+            # A table that cannot say a number must not print one.
+            overall_std_dev = overall.get("overall_std_dev")
             rows: list[tuple[str, str]] = [
                 ("Score Scale",
                  schema_version_label(version) if version is not None else "—"),
                 ("Results On Scale", str(overall.get("total_samples", 0))),
                 ("Mean Ops/Sec", f"{overall.get('overall_mean_ops', 0):,.2f}"),
                 ("Median Ops/Sec", f"{overall.get('overall_median_ops', 0):,.2f}"),
-                ("Std Dev", f"{overall.get('overall_std_dev', 0):,.2f}"),
+                ("Std Dev",
+                 format_std_dev(overall_std_dev, ",.2f")
+                 if overall_std_dev is not None else
+                 f"{NOT_COMPUTABLE_MARK} not computable from "
+                 f"{overall.get('total_samples', 0)} sample(s)"),
                 ("Min / Max", f"{overall.get('overall_min_ops', 0):,.0f} / "
                               f"{overall.get('overall_max_ops', 0):,.0f}"),
                 ("CPU Models", str(overall.get("cpu_model_count", 0))),
@@ -608,7 +623,13 @@ class InsightsScreen(BaseScreen):
                     str(stats.get("sample_count", 0)),
                     f"{ops.get('mean', 0):,.1f}",
                     f"{ops.get('median', 0):,.1f}",
-                    f"{ops.get('std_dev', 0):,.1f}",
+                    # FIX-R3-01: was ``f"{ops.get('std_dev', 0):,.1f}"``. The
+                    # ``0`` default AND the engine's ``else 0`` both turned a
+                    # one-sample CPU into "Std Dev 0.0" — a measured-looking
+                    # zero claiming perfect reproducibility. ``format_std_dev``
+                    # renders NOT COMPUTABLE, and dropping the default means a
+                    # renamed key fails the same honest way.
+                    format_std_dev(ops.get("std_dev"), ",.1f"),
                     f"{ops.get('min', 0):,.0f}",
                     f"{ops.get('max', 0):,.0f}",
                     f"{durations.get('mean', 0):.2f}s",
@@ -636,11 +657,23 @@ class InsightsScreen(BaseScreen):
                 sparkline = engine.get_trend_visualization(recent)
                 direction = trend_info.get("trend", "stable")
                 glyph = TREND_GLYPHS.get(direction, "─")
+                # FIX-R3-07: ``change_rate`` is None when the series starts at
+                # zero — a percentage change from a zero baseline is undefined.
+                # The old ``.get('change_rate', 0.0)`` both fabricated a 0 AND
+                # would have raised on the new None, so the two are handled
+                # together here: an undefined magnitude is SAYING something,
+                # not silently printed as "+0.0%".
+                change_rate = trend_info.get("change_rate")
+                if change_rate is None:
+                    rate_text = trend_info.get(
+                        "change_rate_reason", "change not computable")
+                else:
+                    rate_text = f"{change_rate:+.1f}% change"
                 spark_lines.append(
                     f"{cpu_model} — {label}\n"
                     f"  {sparkline}\n"
                     f"  {glyph} {direction.upper()} "
-                    f"({trend_info.get('change_rate', 0.0):+.1f}% change, "
+                    f"({rate_text}, "
                     f"last {len(recent)} {label} runs)"
                 )
         spark_widget = self.query_one("#trend_sparklines", Static)
@@ -791,10 +824,9 @@ class InsightsScreen(BaseScreen):
     def _export_report_worker(self) -> None:
         """The hand-rolled json.dump-to-CWD is gone; AnalyticsExporter rules."""
         import os
-        from datetime import timezone
 
         from core import exporters as exporters_module
-        from core.exporters import AnalyticsExporter
+        from core.exporters import AnalyticsExporter, unique_export_path
 
         try:
             engine = AnalyticsEngine()
@@ -804,13 +836,17 @@ class InsightsScreen(BaseScreen):
             report = engine.generate_summary_report(
                 schema_version=_display_version(self._results)
             )
-            stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
             # CALL-time read of the module attribute (a module-level
             # ``from ... import EXPORT_DIR`` would freeze the import-time
             # value and defeat redirection in tests).
             export_dir = exporters_module.EXPORT_DIR
+            # FIX-R3-02: this hand-rolled ``insights_report_<stamp>.json`` had
+            # the SAME second-resolution collision ``export_results`` had —
+            # two reports inside one second replaced the first via
+            # ``os.replace``. It now goes through the ONE uniqueness rule, so
+            # the export path and the corpus path cannot drift apart again.
+            path = unique_export_path(export_dir, "insights_report", "json")
             os.makedirs(export_dir, exist_ok=True)
-            path = os.path.join(export_dir, f"insights_report_{stamp}.json")
             AnalyticsExporter.export_analytics_report(report, path)
         except Exception as exc:  # real error text, never silence
             self.app.call_from_thread(self._export_report_done, None, str(exc))

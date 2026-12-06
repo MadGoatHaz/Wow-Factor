@@ -11,6 +11,7 @@ from __future__ import annotations
 import csv
 import json
 import os
+from pathlib import Path
 
 import pytest
 import xml.etree.ElementTree as ET
@@ -42,17 +43,64 @@ class TestExportResultsHelper:
 
     @pytest.mark.parametrize("fmt", EXPORT_FORMATS)
     def test_writes_all_four_formats_with_timestamped_names(self, tmp_path, fmt):
+        """Names stay chronological AND carry the FIX-R3-02 uniqueness tail.
+
+        The shape used to be ``unit_test_<YYYYmmdd>_<HHMMSS>.<ext>`` — SECOND
+        resolution with nothing else, so two exports of one prefix inside a
+        single second resolved to the SAME path and the second ``os.replace``
+        silently destroyed the first. The name now mirrors the corpus writer's
+        FIX-D20 rule: ``<prefix>_<stamp>_<pid>_<seq>.<ext>``. The timestamp is
+        still the leading, fixed-width part, so ``sorted()`` over the directory
+        is still chronological.
+        """
         payload = _sample_results()
         path = export_results(payload, fmt, "unit_test", dest_dir=str(tmp_path))
         assert os.path.exists(path)
         assert os.path.basename(path).startswith("unit_test_")
         assert path.endswith(f".{fmt}")
-        # Timestamp segment present (YYYYmmdd_HHMMSS = two underscore
-        # segments: 8 digits + 6 digits).
+        # Timestamp segments FIRST (YYYYmmdd_HHMMSS = 8 digits + 6 digits),
+        # then the uniqueness tail (pid + monotonic seq). The prefix itself may
+        # contain underscores, so the contract is checked on the TAIL.
         stem = os.path.basename(path)[: -len(fmt) - 1]
         segments = stem.split("_")
-        assert len(segments[-1]) == 6 and segments[-1].isdigit()
-        assert len(segments[-2]) == 8 and segments[-2].isdigit()
+        assert len(segments) >= 4, segments
+        date_seg, time_seg, pid_seg, seq_seg = segments[-4:]
+        assert len(date_seg) == 8 and date_seg.isdigit(), segments
+        assert len(time_seg) == 6 and time_seg.isdigit(), segments
+        assert pid_seg.isdigit(), segments
+        assert len(seq_seg) == 6 and seq_seg.isdigit(), segments
+
+    def test_two_exports_in_one_second_never_replace_each_other(self, fmt="csv"):
+        """FIX-R3-02 TEETH: both payloads must survive on disk.
+
+        Pre-fix both calls produced one path and the first file's contents were
+        gone with no trace.
+        """
+        import tempfile
+        from datetime import datetime
+        from unittest.mock import patch
+
+        from core import exporters as exporters_module
+        from factories import make_result_dict
+
+        def one(ops: float) -> list[dict]:
+            return [make_result_dict(ops_per_second=ops, num_threads=1)]
+
+        frozen = datetime(2026, 12, 6, 10, 30, 0)
+        with tempfile.TemporaryDirectory() as td:
+            with patch.object(exporters_module, "datetime") as fake_dt:
+                fake_dt.now.return_value = frozen
+                fake_dt.strptime.side_effect = (
+                    lambda v, f: datetime.strptime(v, f))
+                first = export_results(one(111.0), fmt, "same", dest_dir=td)
+                second = export_results(one(222.0), fmt, "same", dest_dir=td)
+
+            assert first != second, "two exports in one second collided"
+            written = sorted(p.name for p in Path(td).iterdir())
+            assert len(written) == 2, written
+            bodies = [p.read_text() for p in sorted(Path(td).iterdir())]
+            assert any("111.0" in b for b in bodies), bodies
+            assert any("222.0" in b for b in bodies), bodies
 
     def test_creates_missing_dest_dir(self, tmp_path):
         target = tmp_path / "nested" / "exports"

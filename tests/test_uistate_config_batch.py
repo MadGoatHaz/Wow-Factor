@@ -478,14 +478,56 @@ class TestD16SingleBatchRunsValidator:
     the app refused a value it had itself stored.
     """
 
-    def test_one_bound_lives_in_one_place(self):
+    @pytest.mark.asyncio
+    async def test_one_bound_lives_in_one_place(self, temp_config):
+        """The bound is SHARED behaviourally, not just by a source grep.
+
+        REPLACES ``assert "validate_batch_runs" in _source("ui/screens/profiles.py")``
+        — a grep that proved the NAME appears in a file and broke on any rename,
+        while passing on a screen that called the validator and then discarded
+        its result.
+
+        This drives the Profiles screen's OWN validation with a value outside
+        the shared bound and asserts it is refused with the shared validator's
+        message, so the two screens cannot drift apart in BEHAVIOUR — which is
+        the defect D-16 actually was.
+        """
         assert Validation.BATCH_RUNS_MIN == 1
         assert Validation.BATCH_RUNS_MAX == 100
-        source = _source("ui/screens/profiles.py")
-        assert "validate_batch_runs" in source, (
-            "ProfilesScreen must call the shared validator, not hand-roll bounds"
+
+        # The shared validator's own verdicts, which the screen must agree with.
+        # Contract: (value, None) on success, (None, error) on failure.
+        shared_value, shared_message = Validation().validate_batch_runs("101")
+        assert shared_value is None
+        assert shared_message
+        assert Validation().validate_batch_runs("50") == (50, None)
+
+        from textual.widgets import Input
+
+        async with pilot_app(app=wowfactor_app(config=temp_config)) as pilot:
+            profiles = ProfilesScreen()
+            pilot.app.push_screen(profiles)
+            await pilot.pause()
+            profiles.action_create_profile()
+            await pilot.pause()
+            for widget_id, value in (
+                ("#input_profile_name", "OverMax"),
+                ("#input_duration", "1"),
+                ("#input_threads", "1"),
+                ("#input_batch_runs", "101"),
+                ("#input_cooldown", "0"),
+            ):
+                profiles.query_one(widget_id, Input).value = value
+            ok, message = profiles._validate_inputs()
+
+        assert ok is False, (
+            "the Profiles screen accepted a batch-run count the shared "
+            "validator refuses — the two bounds have drifted apart"
         )
-        assert "Batch runs must be at least 1." not in source
+        assert message == shared_message, (
+            f"the screen's refusal is not the shared validator's: "
+            f"{message!r} vs {shared_message!r}"
+        )
 
     async def test_profile_with_one_batch_run_is_accepted_by_both_screens(
         self, temp_config
