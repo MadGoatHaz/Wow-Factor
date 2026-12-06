@@ -65,6 +65,14 @@ def _v2(record: dict, *, ops: float, ts: str, wall: float = 20.0) -> dict:
 
     The v2 ops value is inflated the way the R-17 denominator fix inflates it,
     so any test that accidentally compares scales would see a fake winner.
+
+    FIX-D11: stamping a record must not leave it self-contradictory. This helper
+    overwrites ``ops_per_second`` and ``duration_seconds`` AFTER
+    ``make_result_dict`` has already derived ``total_operations`` from the
+    DEFAULT rate, so the derived total has to be recomputed here too — otherwise
+    the record claims 5.1M ops/sec over 15 s while carrying a 12,345,678-op
+    count, and ``core.results.is_plausible`` (which now cross-checks exactly
+    that) correctly marks it SUSPECT.
     """
     out = dict(record)
     out["schema_version"] = 2
@@ -73,6 +81,7 @@ def _v2(record: dict, *, ops: float, ts: str, wall: float = 20.0) -> dict:
     out["duration_seconds"] = 15.0
     out["wall_time_seconds"] = wall
     out["warmup_seconds"] = 5.0
+    out["total_operations"] = int(round(ops * out["duration_seconds"]))
     return out
 
 

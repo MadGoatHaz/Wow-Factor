@@ -1194,6 +1194,83 @@ def aggregate_scores_by_cpu(
     return sorted_cpus, averages
 
 
+def _score_distribution_bounds(
+    scores_sorted: List[float]
+) -> tuple[float, float] | None:
+    """Percentile-clamped ``(low, high)`` bin bounds, or ``None`` if unneeded.
+
+    The 1st/99th-percentile clamp exists for a real reason — one 68-billion
+    outlier would otherwise stretch the axis until every genuine score lands in
+    the first bin. What was NOT real was the SILENCE: the histogram dropped
+    those records while the Insights table above it printed the full count.
+    ``get_score_distribution_exclusions`` now reports exactly what fell outside
+    these bounds, from the SAME computation, so the two can never disagree.
+    """
+    n = len(scores_sorted)
+    if n < 3:
+        return None
+    low_idx = max(0, int(n * 0.01))
+    high_idx = min(n - 1, int(n * 0.99))
+    return scores_sorted[low_idx], scores_sorted[high_idx]
+
+
+def get_score_distribution_exclusions(data: List[Dict]) -> Dict[str, int]:
+    """How many records ``get_score_distribution`` does NOT put in a bin.
+
+    FIX-D22 — disclosure, not hiding. The histogram clamps its axis to the
+    1st/99th percentile and silently skipped everything outside it (measured on
+    the user's corpus: 80 of 4056 records, 1.97%, vanished without a word —
+    ``work/scratch/mathhonesty/probe_before.log`` D-22), while the table above
+    it stated "Results On Scale: 4056". A reader comparing the two numbers had
+    no way to know the difference was deliberate.
+
+    Returns a breakdown that always sums to ``len(data)``::
+
+        {'total': N, 'binned': N, 'below_range': N, 'above_range': N,
+         'non_numeric': N}
+
+    ``non_numeric`` counts records whose ``ops_per_second`` is missing or not a
+    number — the histogram drops those too, and they were dropped silently as
+    well (0 on today's corpus, but the disclosure must not depend on that).
+    """
+    total = len(data)
+    numeric: List[float] = []
+    for d in data:
+        val = d.get('ops_per_second', 0)
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            numeric.append(float(val))
+
+    result = {
+        'total': total,
+        'non_numeric': total - len(numeric),
+        'below_range': 0,
+        'above_range': 0,
+        'binned': 0,
+    }
+    if not numeric:
+        return result
+
+    scores_sorted = sorted(numeric)
+    bounds = _score_distribution_bounds(scores_sorted)
+    if bounds is None:
+        # n < 3: the histogram bins everything into one bin, nothing excluded.
+        result['binned'] = len(numeric)
+        return result
+
+    min_score, max_score = bounds
+    if min_score >= max_score:
+        # Degenerate axis (e.g. every score identical): one bin holds all n.
+        result['binned'] = len(numeric)
+        return result
+
+    below = sum(1 for v in numeric if v < min_score)
+    above = sum(1 for v in numeric if v > max_score)
+    result['below_range'] = below
+    result['above_range'] = above
+    result['binned'] = len(numeric) - below - above
+    return result
+
+
 def get_score_distribution(
     data: List[Dict],
     num_bins: int = 20,
@@ -1203,6 +1280,12 @@ def get_score_distribution(
     Calculates score distribution for histogram.
     Uses fixed bin count (num_bins) or explicit bin_size if provided.
     Filters out extreme outliers to prevent runaway bin creation.
+
+    FIX-D22: the filter is still there — a 68-billion outlier must not stretch
+    the axis — but it is no longer SILENT. Pair this with
+    :func:`get_score_distribution_exclusions` and show the excluded count
+    next to the total (``ui/screens/analytics.py`` does), so a reader never
+    mistakes "the bins sum to less than the table says" for data loss.
     """
     if not data:
         return [], []
@@ -1218,25 +1301,22 @@ def get_score_distribution(
 
     # Sort scores
     scores_sorted = sorted(scores)
-    n = len(scores_sorted)
 
-    # Handle small datasets without percentile filtering
-    if n < 3:
+    bounds = _score_distribution_bounds(scores_sorted)
+    if bounds is None:
+        # Handle small datasets without percentile filtering
         min_score = scores_sorted[0]
         max_score = scores_sorted[-1]
         if min_score == max_score:
-            return [f"{int(min_score)}"], [n]
+            return [f"{int(min_score)}"], [len(scores)]
         step = max(abs(max_score - min_score), 1.0)
-        return [f"{int(min_score)}-{int(min_score + step)}"], [n]
+        return [f"{int(min_score)}-{int(min_score + step)}"], [len(scores)]
 
     # Use percentile-based bounds to filter extreme outliers
-    low_idx = max(0, int(n * 0.01))
-    high_idx = min(n - 1, int(n * 0.99))
-    min_score = scores_sorted[low_idx]
-    max_score = scores_sorted[high_idx]
+    min_score, max_score = bounds
 
     if min_score >= max_score:
-        return [f"{int(min_score)}"], [n]
+        return [f"{int(min_score)}"], [len(scores)]
 
     # Determine step size: use explicit bin_size if provided, otherwise derive from num_bins
     if bin_size is not None and bin_size > 0:

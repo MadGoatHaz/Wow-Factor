@@ -89,7 +89,7 @@ def make_result_dict(
     *,
     timestamp: str | None = None,
     duration_seconds: float = 15.0,
-    total_operations: int = 12_345_678,
+    total_operations: int | None = None,
     ops_per_second: float = 823_045.2,
     num_threads: int = 1,
     platform: str = "linux",
@@ -101,7 +101,40 @@ def make_result_dict(
     """Build a result dict in the REAL nested shape ``core/`` produces.
 
     Any key not named above is merged at the top level via ``extra``.
+
+    FIX-D11 (fixture honesty): ``total_operations`` is DERIVED from
+    ``ops_per_second * duration_seconds`` when the caller does not supply it.
+
+    WHY. ``core.benchmark.save_benchmark_results`` — the only writer that has
+    ever produced a corpus record — always satisfies
+    ``ops_per_second == total_operations / duration_seconds`` (up to the 2dp/4dp
+    it stores). The old independent defaults (``12_345_678`` ops over ``15.0`` s
+    at ``823_045.2`` ops/s) happened to be consistent, but the moment a fixture
+    overrode ONE of the three the record became one the app could never have
+    written — and ``core.results.is_plausible`` now checks exactly that
+    consistency. Fixing it here means every fixture in the suite is a record the
+    product could produce, instead of patching each call site.
+
+    The default output is UNCHANGED: ``823_045.2 * 15.0 == 12_345_678`` exactly,
+    so a no-argument ``make_result_dict()`` is byte-identical to before. Passing
+    ``total_operations`` explicitly is still honoured, which is how a test
+    deliberately builds a self-contradictory record (see
+    ``tests/test_math_honesty_batch.py::TestD11PlausibilityCrossCheck``).
     """
+    if total_operations is None:
+        # Derive only when the inputs are actually numeric. A fixture that
+        # deliberately passes a CORRUPT ``ops_per_second`` (e.g. the string
+        # "not a number", used to exercise the unreadable-record path) must not
+        # crash the factory — it falls back to the historical default, which is
+        # irrelevant for a record that is meant to be invalid anyway.
+        if (isinstance(ops_per_second, (int, float))
+                and not isinstance(ops_per_second, bool)
+                and isinstance(duration_seconds, (int, float))
+                and not isinstance(duration_seconds, bool)):
+            total_operations = int(round(ops_per_second * duration_seconds))
+        else:
+            total_operations = 12_345_678
+
     record: dict[str, Any] = {
         "timestamp": timestamp if timestamp is not None else _default_timestamp(),
         "duration_seconds": duration_seconds,

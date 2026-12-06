@@ -32,7 +32,7 @@ wrapper — the actual C5 violation — is gone.
 
 from __future__ import annotations
 
-from math import sqrt
+from typing import Any
 
 from textual import on
 from textual.app import ComposeResult
@@ -47,7 +47,7 @@ from textual.widgets import (
 )
 from textual_plotext import PlotextPlot
 
-from core.analytics_engine import AnalyticsEngine
+from core.analytics_engine import AnalyticsEngine, sample_std_dev
 from core.benchmark import format_large_number
 from core.results import (
     BenchmarkResult,
@@ -284,21 +284,43 @@ class CompareCPUScreen(BaseScreen):
     # ------------------------------------------------------------ rendering
 
     @staticmethod
-    def _calc_stats(results_list: list[BenchmarkResult]) -> dict[str, float]:
-        """Stats from TYPED accessors — never dict-key reads (contract lint)."""
+    def _calc_stats(results_list: list[BenchmarkResult]) -> dict[str, Any]:
+        """Stats from TYPED accessors — never dict-key reads (contract lint).
+
+        FIX-D13: ``stddev`` comes from :func:`core.analytics_engine.sample_std_dev`,
+        the ONE definition the whole app uses. It used to be computed here with
+        POPULATION variance (``/n``) while ``compare_cpu_profiles`` — invoked by
+        the very same Compare click to produce the verdict — used ``statistics
+        .stdev`` (SAMPLE, ``/(n-1)``). For [100, 200, 300] that is 81.65 on the
+        row and 100.00 in the verdict: two numbers under one label.
+
+        ``stddev`` is ``None`` for fewer than two samples — NOT COMPUTABLE,
+        never a fabricated 0. A single run has no measurable spread, and the old
+        ``0`` claimed perfect reproducibility from one measurement.
+        """
         if not results_list:
-            return {"avg": 0, "max": 0, "min": 0, "stddev": 0, "count": 0}
+            return {"avg": 0, "max": 0, "min": 0, "stddev": None, "count": 0}
         ops = [r.ops_per_second for r in results_list]
         n = len(ops)
         avg = sum(ops) / n
-        variance = sum((x - avg) ** 2 for x in ops) / n if n > 0 else 0
         return {
             "avg": avg,
             "max": max(ops),
             "min": min(ops),
-            "stddev": sqrt(variance),
+            "stddev": sample_std_dev(ops),
             "count": n,
         }
+
+    @staticmethod
+    def _metric_cell(value: float | None) -> str:
+        """Format a metric value, or an explicit '—' when it is not computable.
+
+        FIX-D13: ``None`` must never reach ``format_large_number`` (which would
+        raise on the comparison) and must never be shown as ``0``.
+        """
+        if value is None:
+            return "—"
+        return format_large_number(value)
 
     def _display_comparison(
         self,
@@ -346,11 +368,19 @@ class CompareCPUScreen(BaseScreen):
         table.add_column("Metric", key="metric")
         table.add_column(cpu1_name[:40], key="cpu1")
         table.add_column(cpu2_name[:40], key="cpu2")
-        table.add_column("Δ %", key="delta")
+        # FIX-D14: the header NAMES the convention, because the sign alone was
+        # ambiguous — for Std Dev (lower is better) a positive number means
+        # cpu2 got WORSE unless the reader already knows the column is
+        # sign-inverted. "cpu2 vs cpu1, + = cpu2 better" is now stated.
+        table.add_column("Δ % (cpu2 vs cpu1, + = cpu2 better)", key="delta")
 
         # Direction semantics: True = higher is better, False = lower is
         # better, None = metadata row (never direction-flagged — D13).
-        metrics: list[tuple[str, str, float, float, bool | None]] = [
+        # ``stddev`` is the only entry that can be None (FIX-D13: one sample has
+        # no computable spread).
+        metrics: list[
+            tuple[str, str, float | None, float | None, bool | None]
+        ] = [
             ("Average OPS/sec", "avg", stats1["avg"], stats2["avg"], True),
             ("Max OPS/sec", "max", stats1["max"], stats2["max"], True),
             ("Min OPS/sec", "min", stats1["min"], stats2["min"], True),
@@ -360,14 +390,55 @@ class CompareCPUScreen(BaseScreen):
         ]
 
         for display_name, _key, val1, val2, higher_better in metrics:
+            # FIX-D13: a NOT-COMPUTABLE value (one sample -> no std dev) renders
+            # as an explicit "—", never as a fabricated 0 that the ▲/▼ glyphs
+            # would then score as a winner or a loser. With one side unknown
+            # there is also nothing to compare, so NO glyph is drawn either.
+            if val1 is None or val2 is None:
+                table.add_row(
+                    display_name,
+                    self._metric_cell(val1),
+                    self._metric_cell(val2),
+                    "—",
+                )
+                continue
+
             cell1_value = format_large_number(val1)
             cell2_value = format_large_number(val2)
 
             if higher_better is None:
-                delta_cell = "—"  # metadata row: no direction, no color, no glyph
+                # Metadata row: no direction, no colour, no glyph.
+                delta_cell = "—"
+            elif val1 == 0:
+                # FIX-D14(b): a percent change against a ZERO baseline is
+                # UNDEFINED, not zero. The old `... if val1 else 0.0` printed
+                # "+0.0%" while the glyphs beside it declared the OTHER cpu the
+                # winner — the column contradicted the row it annotated. The
+                # corpus contains such records (3 files with ops_per_second 0).
+                #
+                # Only the RATIO is suppressed. The ▲/▼ glyphs are still drawn
+                # below, because comparing two KNOWN values needs no division —
+                # dropping them too would destroy information the row legitimately
+                # has (found by runtime probe, not by inference).
+                delta_cell = "—"
             else:
-                delta_pct = ((val2 - val1) / val1 * 100) if val1 else 0.0
+                # FIX-D14(a): the column reads "how much better cpu2 is than
+                # cpu1, in percent". For a LOWER-is-better metric (Std Dev) the
+                # raw (val2-val1)/val1 is positive exactly when cpu2 got WORSE,
+                # so the sign is inverted to keep the column consistent with the
+                # ▲/▼ glyphs. Before this fix, Std Dev 100 vs 200 rendered
+                # "+100.0%" next to a ▼ on cpu2 — "cpu2 is 100% better" beside
+                # a glyph saying cpu2 lost.
+                #
+                # NOTE the residual asymmetry, which is inherent and NOT a
+                # defect: percentage change is relative to cpu1, so 100->200 is
+                # +100% while 200->100 is -50% for the same pair of values. The
+                # header names the baseline ("cpu2 vs cpu1") so the reader knows.
+                raw_pct = (val2 - val1) / val1 * 100
+                delta_pct = raw_pct if higher_better else -raw_pct
                 delta_cell = f"{delta_pct:+.1f}%"
+
+            if higher_better is not None:
                 if higher_better:
                     better = 1 if val1 >= val2 else (2 if val2 > val1 else 0)
                 else:

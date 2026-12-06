@@ -16,6 +16,73 @@ from core.results import schema_version_label, schema_version_of
 logger = logging.getLogger(__name__)
 
 
+# ============================================================================
+# THE ONE DEFINITION OF STANDARD DEVIATION (FIX-D13)
+# ============================================================================
+#
+# Before this function existed, "Std Dev OPS/sec" meant TWO different numbers
+# inside ONE click of the Compare button:
+#
+#   * ``ui/screens/views/charts.py::_calc_stats`` used POPULATION variance
+#     (sum of squared deviations / n) and drew the table row from it;
+#   * ``AnalyticsEngine.compare_cpu_profiles`` — invoked by the SAME click to
+#     produce the verdict — used ``statistics.stdev``, the SAMPLE estimator
+#     (/(n-1)), and fed it into the pooled-variance t-statistic.
+#
+# They differ by sqrt(n/(n-1)): 81.65 vs 100.00 for [100, 200, 300]
+# (work/scratch/mathhonesty/probe_before.log, D-13). A user reading one number
+# and trusting the verdict built on the other was being shown two truths.
+#
+# WHY SAMPLE (/(n-1)) IS THE RIGHT ONE HERE — three independent reasons:
+#
+#  1. WHAT THE SAMPLES ARE. The runs stored for one CPU are repeated
+#     measurements of a stochastic process (thread scheduling, turbo state,
+#     cache pressure), not a census of every run that could ever happen. The
+#     quantity of interest is the dispersion of the underlying distribution,
+#     which is ESTIMATED from these runs. Bessel's correction (n-1) makes that
+#     estimate unbiased; dividing by n systematically understates the spread
+#     and — worse — reports EXACTLY ZERO spread for a single run, which is a
+#     fabricated "perfectly reproducible" claim about one measurement.
+#
+#  2. WHAT THE VERDICT IS BUILT ON. ``compare_cpu_profiles`` computes a
+#     pooled-variance two-sample t-statistic:
+#         s_p^2 = ((n1-1)s1^2 + (n2-1)s2^2) / (n1+n2-2)
+#     That formula's degrees-of-freedom accounting is only correct when s1^2
+#     and s2^2 are SAMPLE variances. Unifying on the sample estimator makes the
+#     number the user reads the same quantity the significance test used.
+#
+#  3. WHAT THE REST OF THE ENGINE ALREADY DOES. ``get_stats_for_cpu``,
+#     ``get_platform_summary`` and ``get_overall_statistics`` all already call
+#     ``statistics.stdev``. The population variant existed in exactly ONE
+#     place — the UI's private helper. Unifying on the sample estimator
+#     therefore changes one display and no engine consumer.
+#
+# ``None`` means NOT COMPUTABLE, never zero: fewer than two samples carry no
+# degrees of freedom, so there is no spread to report. Callers must render an
+# explicit "—" rather than a fabricated 0.
+def sample_std_dev(values) -> Optional[float]:
+    """SAMPLE standard deviation (Bessel-corrected, /(n-1)) or ``None``.
+
+    The single definition every std-dev consumer must use (FIX-D13). Returns
+    ``None`` for fewer than two values — one measurement has no measurable
+    spread, and reporting 0.0 there would claim perfect reproducibility from a
+    single sample.
+    """
+    vals = list(values)
+    if len(vals) < 2:
+        return None
+    return statistics.stdev(vals)
+
+
+#: FIX-D26 — the "flat" band for :meth:`AnalyticsEngine.detect_trend`, as a
+#: PERCENT of the series' own mean level, projected across the regression's
+#: time span. 2.0% is not a new invention: it is the same band
+#: ``detect_trends`` (the sparkline reader) has always used to call a series
+#: "stable", so the module's two trend classifiers now share one meaning of
+#: "no real change" instead of one being an absolute 0.1 ops/sec-per-second.
+FLAT_RELATIVE_THRESHOLD_PCT: float = 2.0
+
+
 class AnalyticsEngine:
     """
     Advanced analytics engine for processing and analyzing benchmark results.
@@ -79,7 +146,7 @@ class AnalyticsEngine:
         mode_val = (statistics.mode(cpu_scores)
                     if len(set(cpu_scores)) < len(cpu_scores)
                     else None)
-        std_dev = statistics.stdev(cpu_scores) if len(cpu_scores) > 1 else 0.0
+        std_dev = sample_std_dev(cpu_scores)
         min_val = min(cpu_scores)
         max_val = max(cpu_scores)
 
@@ -88,8 +155,13 @@ class AnalyticsEngine:
             'count': len(cpu_scores),
             'mean': round(mean_val, 2),
             'median': round(median_val, 2),
-            'mode': round(mode_val, 2) if mode_val else None,
-            'std_dev': round(std_dev, 2),
+            # FIX-D29: `if mode_val` is FALSY for a mode of exactly 0, so a CPU
+            # whose most common score is 0 reported its mode as ABSENT instead
+            # of 0. The test is `is not None`; `mode_val` is already None when
+            # every score is distinct (the guard above), which is the real
+            # "no mode" case.
+            'mode': round(mode_val, 2) if mode_val is not None else None,
+            'std_dev': round(std_dev, 2) if std_dev is not None else None,
             'min': round(min_val, 2),
             'max': round(max_val, 2),
             'range': round(max_val - min_val, 2),
@@ -212,23 +284,56 @@ class AnalyticsEngine:
                      for x, y in zip(x_values, y_values))
         r_squared = 1 - (ss_res / ss_tot) if ss_tot > 0 else 0
 
-        if abs(slope) < 0.1:
-            direction = 'flat'
-        elif slope > 0:
-            direction = 'improving'
+        # FIX-D26: the "flat" test was ABSOLUTE — `abs(slope) < 0.1` where the
+        # slope is ops/sec PER SECOND. That threshold is scale-blind in both
+        # directions (measured, work/scratch/mathhonesty/probe_before.log):
+        #   * a ~100 ops/sec CPU drifting +2.0% across the whole window has
+        #     slope 0.0083 -> called "flat" (a 100x-relative miss at the low end
+        #     would be worse still);
+        #   * a 68-billion outlier drifting +0.4% has slope 1,133,333 -> called
+        #     "improving" FOREVER, because no realistic slope for that scale can
+        #     ever fall under 0.1.
+        # The threshold is now RELATIVE: the fitted slope is projected across
+        # the span the regression actually covers and expressed as a percentage
+        # of the series' own mean level, then compared against a percentage.
+        # 2.0% matches the threshold `detect_trends` (the sparkline path) has
+        # always used for "stable", so the two trend readers now agree on what
+        # "no real change" means instead of one being absolute and one relative.
+        span_seconds = x_values[-1] - x_values[0]
+        if y_mean > 0:
+            relative_slope_pct = slope * span_seconds / y_mean * 100
+            if abs(relative_slope_pct) < FLAT_RELATIVE_THRESHOLD_PCT:
+                direction = 'flat'
+            elif relative_slope_pct > 0:
+                direction = 'improving'
+            else:
+                direction = 'degrading'
         else:
-            direction = 'degrading'
+            # Every score in the window is 0: there is no level to be relative
+            # to. The fitted slope is then 0 too (no variance to fit), so the
+            # only honest answer is "flat"; the sign branch is unreachable but
+            # kept explicit so a non-zero slope on a zero-mean series can never
+            # be silently labelled flat.
+            relative_slope_pct = 0.0
+            direction = 'flat' if abs(slope) < 1e-12 else (
+                'improving' if slope > 0 else 'degrading'
+            )
 
         confidence = ('high' if r_squared > 0.8
                       else ('medium' if r_squared > 0.5 else 'low'))
 
-        logger.info("Trend for %s: %s (slope=%.4f, R2=%.3f, confidence=%s)",
-                    cpu_model, direction, slope, r_squared, confidence)
+        logger.info("Trend for %s: %s (slope=%.4f, rel=%.2f%%/span, R2=%.3f)",
+                    cpu_model, direction, slope, relative_slope_pct, r_squared)
 
         return {
             'cpu_model': cpu_model,
             'trend_direction': direction,
             'slope': round(slope, 4),
+            # Additive provenance (FIX-D26): the RELATIVE drift the verdict was
+            # actually decided on, so a consumer can see why a huge absolute
+            # slope is "flat" and a tiny one is not.
+            'relative_slope_pct': round(relative_slope_pct, 2),
+            'flat_threshold_pct': FLAT_RELATIVE_THRESHOLD_PCT,
             'r_squared': round(r_squared, 3),
             'confidence': confidence,
             'sample_count': len(recent_data),
@@ -287,8 +392,12 @@ class AnalyticsEngine:
 
         mean1 = statistics.mean(ops1)
         mean2 = statistics.mean(ops2)
-        std1 = statistics.stdev(ops1) if len(ops1) > 1 else 0
-        std2 = statistics.stdev(ops2) if len(ops2) > 1 else 0
+        # FIX-D13: the SHARED sample estimator, so the std-dev this verdict is
+        # built from is the same number the Compare table displays. ``None``
+        # (one sample) is NOT COMPUTABLE — the old ``else 0`` fabricated a
+        # perfectly-reproducible CPU out of a single measurement.
+        std1 = sample_std_dev(ops1)
+        std2 = sample_std_dev(ops2)
 
         # NOTE (R-17): the percentage difference is undefined when mean2 == 0
         # (every cpu2 run scored 0 — reachable, because the validity gate only
@@ -336,9 +445,16 @@ class AnalyticsEngine:
         #   SE(diff) = sqrt(s_p^2 * (1/n1 + 1/n2)),  t = |mean1-mean2| / SE
         dof = len(ops1) + len(ops2) - 2
         if dof > 0:
-            pooled_var: Optional[float] = (((len(ops1) - 1) * std1 ** 2
-                                            + (len(ops2) - 1) * std2 ** 2)
-                                           / dof)
+            # FIX-D13: ``std_i`` is None exactly when ``len(ops_i) < 2``, i.e.
+            # when its pooling weight ``(len(ops_i) - 1)`` is 0 — a one-sample
+            # group contributes nothing to a pooled variance. The weight-zero
+            # term is therefore 0 by construction, so this is algebraically the
+            # SAME estimate the old ``std_i ** 2`` produced for n>1 groups
+            # (test_three_versus_one_sample_still_pools: (2*400 + 0)/2 = 400)
+            # and no longer raises / fabricates for the n==1 group.
+            term1 = ((len(ops1) - 1) * std1 ** 2) if std1 is not None else 0.0
+            term2 = ((len(ops2) - 1) * std2 ** 2) if std2 is not None else 0.0
+            pooled_var: Optional[float] = (term1 + term2) / dof
             se_diff = ((pooled_var * (1 / len(ops1) + 1 / len(ops2))) ** 0.5
                        if pooled_var > 0 else 0)
             t_stat = (abs(mean1 - mean2) / se_diff
@@ -367,8 +483,8 @@ class AnalyticsEngine:
             'performance_delta_percent': round(delta_percent, 2),
             'mean_cpu1': round(mean1, 2),
             'mean_cpu2': round(mean2, 2),
-            'std_dev_cpu1': round(std1, 2),
-            'std_dev_cpu2': round(std2, 2),
+            'std_dev_cpu1': (round(std1, 2) if std1 is not None else None),
+            'std_dev_cpu2': (round(std2, 2) if std2 is not None else None),
             'sample_count_cpu1': len(ops1),
             'sample_count_cpu2': len(ops2),
             'degrees_of_freedom': dof,
@@ -406,8 +522,11 @@ class AnalyticsEngine:
 
         mean1 = statistics.mean(ops1)
         mean2 = statistics.mean(ops2)
-        std1 = statistics.stdev(ops1) if len(ops1) > 1 else 0
-        std2 = statistics.stdev(ops2) if len(ops2) > 1 else 0
+        # FIX-D13: same shared sample estimator as compare_cpu_profiles, so the
+        # module holds ONE definition of std dev. None (one sample) is NOT
+        # COMPUTABLE, not a fabricated 0.
+        std1 = sample_std_dev(ops1)
+        std2 = sample_std_dev(ops2)
 
         # R-17 (audit A-03, same defect as compare_cpu_profiles): decide from
         # the MEANS, never from the derived percentage — a zero-throughput
@@ -427,8 +546,8 @@ class AnalyticsEngine:
             'performance_delta_percent': round(delta_percent, 2),
             'mean_ops_platform1': round(mean1, 2),
             'mean_ops_platform2': round(mean2, 2),
-            'std_dev_platform1': round(std1, 2),
-            'std_dev_platform2': round(std2, 2),
+            'std_dev_platform1': (round(std1, 2) if std1 is not None else None),
+            'std_dev_platform2': (round(std2, 2) if std2 is not None else None),
             'sample_count_platform1': len(ops1),
             'sample_count_platform2': len(ops2),
             'cpu_models_platform1': list(set(
@@ -667,20 +786,50 @@ class AnalyticsEngine:
         return {'trend': direction, 'change_rate': round(change_rate, 1)}
 
     def get_trend_visualization(self, scores: List[float]) -> str:
-        """Generate a text-based sparkline visualization."""
+        """Generate a text-based sparkline visualization.
+
+        FIX-D25 (two honest-rendering defects in the old grid):
+
+        * **All values identical rendered a BLANK BOX.** ``range_val`` was
+          forced to 1 when ``max == min``, so every row threshold became
+          ``min + row/5 >= min + 0.2 > min`` and ``s >= threshold`` was never
+          true — five empty rows of light shade beside a "STABLE (0.0% change)"
+          label (measured: 0 filled glyphs,
+          work/scratch/mathhonesty/probe_before.log D-25). A constant series
+          now draws a single FLAT LINE down the middle: it has ink, it says
+          "no variation", and it invents no range that the data does not have.
+        * **The bottom fifth of the scale was invisible for EVERY series.**
+          The old bottom row threshold was ``min + 0.2 * range``, so any value
+          in ``[min, min + 0.2*range)`` — including the minimum itself — was
+          drawn in no row at all. Thresholds now start at ``min`` and step by
+          ``range/height``, so every band of the scale, the floor included, is
+          rendered.
+        """
         if not scores:
             return 'N/A'
 
         min_val = min(scores)
         max_val = max(scores)
-        range_val = max_val - min_val if max_val != min_val else 1
 
         width = min(len(scores), 30)
         height = 5
 
+        if max_val == min_val:
+            # FIX-D25: no range exists, so no row can be "above" another. Draw
+            # the flat line at the vertical centre rather than emitting an empty
+            # box; the position is conventional, not a claim about magnitude.
+            middle = (height + 1) // 2
+            return '\n'.join(
+                ('\u2588' if row == middle else '\u2591') * width
+                for row in range(1, height + 1)
+            )
+
+        range_val = max_val - min_val
         lines = []
         for row in range(height, 0, -1):
-            threshold = min_val + (row / height) * range_val
+            # Row `height` is the TOP band, row 1 the BOTTOM band; the bottom
+            # threshold is `min_val` itself so the floor is always drawn.
+            threshold = min_val + ((row - 1) / height) * range_val
             line_chars = (['\u2588' if s >= threshold else '\u2591'
                            for s in scores[:width]])
             lines.append(''.join(line_chars))
@@ -715,10 +864,28 @@ class AnalyticsEngine:
                 outliers.append(i)
         return outliers
 
-    def get_thread_efficiency(self, scores: List[Dict]) -> Dict[str, float]:
+    def get_thread_efficiency(self, scores: List[Dict]) -> Dict[int, Dict]:
         """
         Analyze thread scaling efficiency.
         Compares single-thread vs multi-thread performance.
+
+        FIX-D12 — the old code FABRICATED numbers where no baseline exists:
+
+        * a scale with NO 1-thread runs at all left ``single_thread_avg`` at the
+          ``.get(1, 0)`` default of 0, so every multi-thread row printed
+          "0.0% efficiency · 0.00x speedup" — an invented measurement of a
+          scaling that was never measured;
+        * a scale whose 1-thread runs ALL scored 0 fell into the same ``else``
+          branch and printed "100.0% · 1.00x" for the 1-thread row and
+          "0.0% · 0.00x" for the rest — again invented, in a table the app
+          itself labels "accuracy-grade".
+
+        Efficiency and speedup are now ``None`` (NOT COMPUTABLE) whenever there
+        is no positive single-thread baseline. ``avg_ops`` is still reported:
+        the average throughput of a thread count IS measurable without a
+        baseline, and hiding it would be its own dishonesty. ``None`` never
+        reaches a formatted number — consumers must render an explicit
+        "no baseline" row (see ``ui/screens/analytics.py``).
         """
         thread_perf = {}
         for s in scores:
@@ -735,23 +902,64 @@ class AnalyticsEngine:
         avg_perf = {t: sum(v)/len(v) for t, v in thread_perf.items()}
 
         # Calculate efficiency relative to single-thread
-        result = {}
-        single_thread_avg = avg_perf.get(1, 0)
+        result: Dict[int, Dict[str, Any]] = {}
+        baseline = avg_perf.get(1)
+        # FIX-D12: the baseline must EXIST and be POSITIVE. `avg_perf.get(1, 0)`
+        # conflated "no 1-thread runs" with "1-thread runs that scored 0"; both
+        # mean the same thing here — there is nothing to scale against.
+        baseline_ok = baseline is not None and baseline > 0
+        baseline_rounded = round(baseline, 2) if baseline_ok else None
+
         for threads, avg in avg_perf.items():
-            if single_thread_avg > 0 and threads > 1:
-                theoretical = single_thread_avg * threads
-                efficiency = (avg / theoretical) * 100 if theoretical > 0 else 0
-                result[threads] = {
-                    'avg_ops': round(avg, 2),
-                    'efficiency_pct': round(efficiency, 1),
-                    'speedup': round(avg / single_thread_avg, 2)
-                }
+            entry: Dict[str, Any] = {'avg_ops': round(avg, 2)}
+            if not baseline_ok:
+                entry.update({
+                    'efficiency_pct': None,
+                    'speedup': None,
+                    'baseline_ops': None,
+                    'baseline_reason': (
+                        'no 1-thread run on this scale'
+                        if baseline is None
+                        else 'every 1-thread run scored 0 ops/sec'
+                    ),
+                })
+            elif threads == 1:
+                # The reference row. 100% / 1.00x is true BY DEFINITION here
+                # (the baseline divided by itself), not a measurement — and it
+                # is only reported when a real positive baseline exists.
+                entry.update({
+                    'efficiency_pct': 100.0,
+                    'speedup': 1.0,
+                    'baseline_ops': baseline_rounded,
+                    'baseline_reason': 'reference row (the baseline itself)',
+                })
+            elif threads > 1:
+                theoretical = baseline * threads
+                entry.update({
+                    'efficiency_pct': round((avg / theoretical) * 100, 1),
+                    'speedup': round(avg / baseline, 2),
+                    'baseline_ops': baseline_rounded,
+                    'baseline_reason': 'measured against the 1-thread average',
+                })
             else:
-                result[threads] = {
-                    'avg_ops': round(avg, 2),
-                    'efficiency_pct': 100.0 if threads == 1 else 0,
-                    'speedup': 1.0 if threads == 1 else 0
-                }
+                # FIX-D12 (found by runtime probe, NOT by inference):
+                # ``num_threads`` 0 is REACHABLE ON THE REAL CORPUS — 112 of the
+                # user's 4056 records carry no ``num_threads`` key at all, and
+                # ``core.results.parse_result`` materialises the absence as 0,
+                # which ``to_dict()`` hands straight back here. Scaling a
+                # zero-thread configuration against a 1-thread baseline is
+                # undefined (``baseline * 0 == 0`` divides by zero), and the OLD
+                # code did not crash — it fell into the fabrication branch and
+                # printed "0.0% efficiency · 0.00x speedup" for a thread count
+                # that was never recorded. Reporting it as not computable is
+                # both the only safe arithmetic and the truthful answer.
+                entry.update({
+                    'efficiency_pct': None,
+                    'speedup': None,
+                    'baseline_ops': baseline_rounded,
+                    'baseline_reason': 'thread count not recorded (0)',
+                })
+            result[threads] = entry
 
         return result
 

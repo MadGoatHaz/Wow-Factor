@@ -716,9 +716,13 @@ class TestScreenCompareCPU:
         assert not hasattr(CompareCPUScreen, 'export_to_csv')
 
     def test_calc_stats_is_typed_and_empty_safe(self):
+        """FIX-D13: ``stddev`` is None (NOT COMPUTABLE) for an empty/1-sample set.
+
+        It used to be ``0`` — a fabricated "zero spread" for data that has none.
+        """
         from ui.screens.views.charts import CompareCPUScreen
         stats = CompareCPUScreen._calc_stats([])
-        assert stats == {"avg": 0, "max": 0, "min": 0, "stddev": 0, "count": 0}
+        assert stats == {"avg": 0, "max": 0, "min": 0, "stddev": None, "count": 0}
 
 
 class TestScreenInsights:

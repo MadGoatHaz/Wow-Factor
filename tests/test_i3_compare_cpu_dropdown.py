@@ -22,6 +22,7 @@ This rewrite:
 from __future__ import annotations
 
 import math
+import statistics
 
 import pytest
 from textual.widgets import Select, Static
@@ -105,7 +106,16 @@ class TestSelectWidgets:
 
 
 class TestStatsCalculation:
-    """_calc_stats over TYPED rows — the same math, the contract-clean input."""
+    """_calc_stats over TYPED rows — the same math, the contract-clean input.
+
+    FIX-D13: these assertions used to pin POPULATION variance (``/n``), which is
+    the definition ``compare_cpu_profiles`` — invoked by the very same Compare
+    click to produce the verdict — did NOT use (it used ``statistics.stdev``,
+    SAMPLE ``/(n-1)``). The row and the verdict therefore showed two different
+    numbers under one label. The whole app now reads
+    :func:`core.analytics_engine.sample_std_dev`, the SAMPLE estimator, and a
+    single sample is NOT COMPUTABLE (``None``) rather than a fabricated 0.
+    """
 
     @staticmethod
     def _typed(ops_values):
@@ -117,14 +127,16 @@ class TestStatsCalculation:
 
     def test_calc_stats_empty(self):
         stats = CompareCPUScreen._calc_stats([])
-        assert stats == {"avg": 0, "max": 0, "min": 0, "stddev": 0, "count": 0}
+        assert stats == {"avg": 0, "max": 0, "min": 0, "stddev": None, "count": 0}
 
     def test_calc_stats_single_value(self):
         stats = CompareCPUScreen._calc_stats(self._typed([1000]))
         assert stats["avg"] == 1000.0
         assert stats["max"] == 1000
         assert stats["min"] == 1000
-        assert stats["stddev"] == 0.0
+        # FIX-D13: one measurement has no degrees of freedom. Reporting 0.0
+        # claimed perfect reproducibility from a single sample.
+        assert stats["stddev"] is None
         assert stats["count"] == 1
 
     def test_calc_stats_multiple_values(self):
@@ -133,15 +145,20 @@ class TestStatsCalculation:
         assert stats["max"] == 3000
         assert stats["min"] == 1000
         assert stats["count"] == 3
-        # population stddev: sqrt(((1000-2000)^2 + 0 + (3000-2000)^2) / 3)
-        assert abs(stats["stddev"] - math.sqrt(2_000_000 / 3)) < 0.01
+        # FIX-D13: SAMPLE stddev — sqrt(((1000-2000)^2 + 0 + (3000-2000)^2) / 2)
+        # = sqrt(1_000_000) = 1000.0. The old population figure was
+        # sqrt(2_000_000/3) = 816.50, which is what the verdict disagreed with.
+        assert abs(stats["stddev"] - 1000.0) < 0.01
+        assert stats["stddev"] == pytest.approx(statistics.stdev([1000, 2000, 3000]))
 
     def test_calc_stats_stddev_precision(self):
         stats = CompareCPUScreen._calc_stats(
             self._typed([i * 100 for i in range(1, 11)])
         )
-        # mean 550, var 82500 -> stddev sqrt(82500)
-        assert abs(stats["stddev"] - math.sqrt(82500)) < 0.01
+        # mean 550, sum of squared deviations 825_000 ->
+        # SAMPLE var = 825_000 / 9 -> stddev sqrt(825000/9) = 302.765
+        # (the old population figure was sqrt(82500) = 287.228).
+        assert abs(stats["stddev"] - math.sqrt(825_000 / 9)) < 0.01
         assert stats["count"] == 10
 
 

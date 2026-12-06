@@ -537,21 +537,104 @@ IMPLAUSIBLE_OPS_PER_SECOND: float = 1.0e9
 #: The R-17 collector records the longest worker window; real runs are >= 0.1 s.
 IMPLAUSIBLE_DURATION_SECONDS: float = 1.0e-3
 
+#: Relative slack the implied-window cross-check allows before calling a record
+#: self-contradictory (FIX-D11). It is DERIVED FROM THE STORAGE FORMAT, not
+#: guessed. ``core.benchmark.save_benchmark_results`` writes ``ops_per_second``
+#: as ``round(rate, 2)`` and ``duration_seconds`` as ``round(duration, 4)``
+#: while ``total_operations`` is an exact int, so a perfectly consistent record
+#: still shows a residual. Both contributors are added, as relative errors:
+#:
+#:   * rate rounding     — ``ops / rate`` inherits ``0.005 / rate``;
+#:   * duration rounding — the recorded window carries ``0.00005`` absolute.
+#:
+#: Measured on the real corpus (``work/scratch/mathhonesty/probe_d11.log``) the
+#: worst genuine record sits at 1.0021x — the 185-op record, whose 0.0100 s
+#: window is stored to 4 dp — so a hand-picked fixed band would have been tuned
+#: to the data. This formula is not: it flags ZERO additional genuine records
+#: and still catches every record whose two fields cannot both be true.
+IMPLIED_WINDOW_ABS_SLACK_SECONDS: float = 0.00005
+IMPLIED_WINDOW_RATE_ROUNDING: float = 0.005
+
+
+def _implied_window_contradiction(result: BenchmarkResult) -> str | None:
+    """The docstring's second test (FIX-D11), or ``None`` if consistent.
+
+    ``ops_per_second`` and ``duration_seconds`` are both derived from
+    ``total_operations``: the rate IS ``ops / duration``. So the window IMPLIED
+    by the pair (``ops / rate``) must equal the window RECORDED
+    (``duration_seconds``) up to the rounding both fields are stored with. When
+    they do not, the record is describing a measurement that cannot have
+    happened — no heuristic, no threshold picked by eye, just two stored
+    numbers that disagree about their own arithmetic.
+    """
+    ops = result.ops_per_second
+    ops_count = result.total_operations
+    duration = result.duration_seconds
+
+    if ops == 0:
+        # A non-zero op count over a finite window ALWAYS yields a positive
+        # rate; a zero rate with work counted is a contradiction. (Zero ops
+        # with a zero rate is merely a null run, not an impossibility.)
+        if ops_count > 0:
+            return (
+                f"{ops_count:,} operations counted but the recorded rate is 0 "
+                f"ops/sec over {duration:.4f}s — the two cannot both be true"
+            )
+        return None
+
+    if ops < 0 or not math.isfinite(ops):
+        return None  # already rejected by is_plausible's own guards
+
+    implied = ops_count / ops
+    recorded = duration
+    if recorded <= 0:
+        # A positive rate over a non-positive window is meaningless.
+        return (
+            f"implied window {implied:.6f}s contradicts the recorded window "
+            f"{recorded:.6f}s"
+        )
+
+    # Multiplicative band: 1 + (rate rounding) + (duration rounding).
+    slack = 1.0 + (IMPLIED_WINDOW_RATE_ROUNDING / abs(ops)) \
+        + (IMPLIED_WINDOW_ABS_SLACK_SECONDS / recorded)
+    if implied > recorded * slack or implied < recorded / slack:
+        return (
+            f"self-inconsistent measurement: {ops_count:,} ops at "
+            f"{ops:,.2f} ops/sec implies a {implied:.6f}s window, but the "
+            f"record says {recorded:.6f}s"
+        )
+    return None
+
 
 def is_plausible(result: BenchmarkResult) -> bool:
     """True iff ``result`` could plausibly have been measured.
 
-    Read-only and side-effect free. Two independent tests, either of which
+    Read-only and side-effect free. Three independent tests, either of which
     marks a record suspect:
 
-    * an absurd throughput (``> IMPLAUSIBLE_OPS_PER_SECOND``); or
-    * a self-inconsistent measurement — ``total_operations`` counted over a
-      measured window too short to contain it, i.e. the implied window
-      (``ops / ops_per_second``) contradicts the recorded one.
+    * an absurd throughput (``> IMPLAUSIBLE_OPS_PER_SECOND``);
+    * a measured window too short to contain the counted work
+      (``< IMPLAUSIBLE_DURATION_SECONDS``); or
+    * a SELF-INCONSISTENT measurement — the window implied by
+      ``total_operations / ops_per_second`` contradicts the recorded
+      ``duration_seconds`` beyond the rounding both fields are stored with
+      (:func:`_implied_window_contradiction`). This third test is the one the
+      old docstring promised and never implemented (FIX-D11).
 
     Returns ``True`` for everything it cannot disprove. This is deliberately
     permissive: a false "suspect" would accuse a genuine result, which is
     worse than the status quo.
+
+    DELIBERATELY NOT A TEST — batch granularity. ``core.benchmark``'s workload
+    emits ops only in whole ``batch_size = 2000`` chunks, so ``total_operations
+    % 2000 != 0`` is impossible *for that writer*. It is NOT impossible for
+    this corpus: 152 of the user's 4056 records violate it, every one written
+    by an EARLIER workload (``wow.py`` counted ``+= 1`` per iteration; the
+    2000-op batch collector only exists from 8f6712e, 2025-12-07 — measured in
+    ``work/scratch/mathhonesty/probe_granularity.log``). Applying it would have
+    marked 3.75% of genuine history SUSPECT, which is precisely the false
+    accusation this function is written to avoid. The impossible-and-version-
+    independent signals are the two above.
     """
     ops = result.ops_per_second
     if not math.isfinite(ops):
@@ -563,14 +646,18 @@ def is_plausible(result: BenchmarkResult) -> bool:
     # A non-zero score over a collapsed window is the fb5c0dd signature.
     if ops > 0 and 0.0 <= result.duration_seconds < IMPLAUSIBLE_DURATION_SECONDS:
         return False
+    # FIX-D11: the cross-check the docstring always claimed.
+    if _implied_window_contradiction(result) is not None:
+        return False
     return True
 
 
 def implausibility_reason(result: BenchmarkResult) -> str | None:
     """Why ``result`` is suspect, or ``None`` if it is plausible.
 
-    The reason NAMES the evidence (a 68-billion rate, a 0.0000 s window) so the
-    disclosure can be specific rather than a bare "invalid".
+    The reason NAMES the evidence (a 68-billion rate, a 0.0000 s window, two
+    stored fields that disagree) so the disclosure can be specific rather than
+    a bare "invalid".
     """
     if is_plausible(result):
         return None
@@ -582,6 +669,17 @@ def implausibility_reason(result: BenchmarkResult) -> str | None:
             f"physically impossible rate ({ops:,.0f} ops/sec); "
             f"measured window was {result.duration_seconds:.4f}s"
         )
+    # The collapsed-window diagnosis is checked BEFORE the cross-check: when the
+    # window itself is impossibly short, that is the primary and more specific
+    # finding, and the implied-window disagreement is a consequence of it.
+    if ops > 0 and 0.0 <= result.duration_seconds < IMPLAUSIBLE_DURATION_SECONDS:
+        return (
+            f"collapsed measured window ({result.duration_seconds:.4f}s) "
+            f"cannot contain {result.total_operations:,} operations"
+        )
+    contradiction = _implied_window_contradiction(result)
+    if contradiction is not None:
+        return contradiction
     return (
         f"collapsed measured window ({result.duration_seconds:.4f}s) "
         f"cannot contain {result.total_operations:,} operations"

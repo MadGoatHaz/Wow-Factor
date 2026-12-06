@@ -54,7 +54,10 @@ from textual.widgets import TabbedContent, TabPane
 from textual_plotext import PlotextPlot
 
 from core.analytics_engine import AnalyticsEngine
-from core.benchmark import get_score_distribution
+from core.benchmark import (
+    get_score_distribution,
+    get_score_distribution_exclusions,
+)
 from core.exporters import EXPORT_DIR
 from core.results import (
     BenchmarkResult,
@@ -94,6 +97,32 @@ MIXED_SCALE_NOTE = (
 def _scale_color(version: int) -> str:
     """plotext color for a schema version's trend series."""
     return SCALE_COLORS.get(version, _SCALE_FALLBACK_COLOR)
+
+
+def _histogram_coverage_text(exclusions: Dict[str, int],
+                             excluded_total: int) -> str:
+    """One honest line reconciling the histogram with the stated total.
+
+    FIX-D22. Always states what the bins DO cover, and breaks the gap down when
+    there is one, so "the bins sum to less than the table" is never a mystery:
+
+      * nothing excluded -> "all N results binned";
+      * something excluded -> "N of M binned · below range: a · above range: b
+        · non-numeric: c (axis clamped to the 1st-99th percentile)".
+    """
+    total = exclusions.get("total", 0)
+    binned = exclusions.get("binned", 0)
+    if not total:
+        return "no results on this scale"
+    if not excluded_total:
+        return f"all {binned} of {total} results binned"
+    return (
+        f"{binned} of {total} results binned · below range: "
+        f"{exclusions.get('below_range', 0)} · above range: "
+        f"{exclusions.get('above_range', 0)} · non-numeric: "
+        f"{exclusions.get('non_numeric', 0)} (axis clamped to the "
+        f"1st-99th percentile)"
+    )
 
 
 def _display_version(results: List[BenchmarkResult]) -> int | None:
@@ -334,9 +363,24 @@ class InsightsScreen(BaseScreen):
             f" — {schema_version_label(version)} scale"
             if version is not None else ""
         )
+        # FIX-D22: the histogram clamps its axis to the 1st/99th percentile so a
+        # single 68-billion outlier cannot stretch it — but it used to drop
+        # those records SILENTLY while the table below stated the full count.
+        # Measured on the user's corpus: 80 of 4056 records (1.97%) vanished
+        # with no word (work/scratch/mathhonesty/probe_before.log D-22). The
+        # exclusion count is now disclosed next to the stated total.
+        exclusions = get_score_distribution_exclusions(
+            [r.to_dict() for r in scoped]
+        )
+        excluded_total = (exclusions["below_range"]
+                          + exclusions["above_range"]
+                          + exclusions["non_numeric"])
         if bins:
             plot.plt.bar(bins, counts)
-            plot.plt.title(f"Score Distribution{scale_suffix}")
+            title = f"Score Distribution{scale_suffix}"
+            if excluded_total:
+                title += f" — {excluded_total} outlier(s) off-scale"
+            plot.plt.title(title)
             plot.plt.xlabel("Score Range")
             plot.plt.ylabel("Count")
         else:
@@ -373,6 +417,14 @@ class InsightsScreen(BaseScreen):
                     "Excluded (other scale)",
                     f"{excluded} result(s) — NOT comparable, see warning above",
                 ))
+            # FIX-D22: reconcile the histogram against the stated total. Without
+            # this row the bins sum to less than "Results On Scale" with no
+            # explanation, and the reader cannot tell deliberate axis-clamping
+            # from data loss.
+            rows.append((
+                "Histogram Coverage",
+                _histogram_coverage_text(exclusions, excluded_total),
+            ))
             for label, value in rows:
                 table.add_row(label, value)
         table.display = True
@@ -631,6 +683,11 @@ class InsightsScreen(BaseScreen):
 
         # Thread scaling PER SCALE (engine.get_thread_efficiency) — a v1
         # single-thread avg vs a v2 multi-thread avg is not a speedup.
+        # FIX-D12: efficiency/speedup are UNDEFINED without a positive 1-thread
+        # baseline. The old code printed "0.0% efficiency · 0.00x speedup" (or
+        # "100.0% · 1.00x") for a scale it could not scale — invented numbers in
+        # a table the app labels "accuracy-grade". Not computable now renders as
+        # an explicit "no baseline" row; the measured avg_ops is still shown.
         for version in versions_present:
             label = schema_version_label(version)
             efficiency = engine.get_thread_efficiency(
@@ -639,10 +696,20 @@ class InsightsScreen(BaseScreen):
             )
             for threads in sorted(efficiency):
                 info = efficiency[threads]
+                eff_pct = info.get("efficiency_pct")
+                speedup = info.get("speedup")
+                if eff_pct is None or speedup is None:
+                    reliability.add_row(
+                        "Thread scaling", f"{threads} thread(s)", label,
+                        f"— efficiency · — speedup · "
+                        f"avg {info['avg_ops']:,.0f} ops/sec "
+                        f"({info.get('baseline_reason', 'no baseline')})",
+                    )
+                    continue
                 reliability.add_row(
                     "Thread scaling", f"{threads} thread(s)", label,
-                    f"{info['efficiency_pct']:.1f}% efficiency · "
-                    f"{info['speedup']:.2f}x speedup · "
+                    f"{eff_pct:.1f}% efficiency · "
+                    f"{speedup:.2f}x speedup · "
                     f"avg {info['avg_ops']:,.0f} ops/sec",
                 )
 
