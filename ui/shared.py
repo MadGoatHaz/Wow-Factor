@@ -14,12 +14,12 @@ in ui/theme.py remains the single source of truth; nothing here hardcodes a
 color.
 """
 
+import logging
 from typing import List, Mapping
 
 from textual.widgets import Static
 
-# Import theme system for centralized design tokens
-from ui.theme import CLASSIC_THEME_VARIABLES
+logger = logging.getLogger(__name__)
 
 # --- Gradient and Color Definitions (UI assets) ---
 #: Token order for the header rainbow ramp. Resolved per active theme, so the
@@ -33,6 +33,17 @@ GRADIENT_TOKEN_ORDER: tuple[str, ...] = (
     "color-accent-pink",
     "color-accent-orange",
     "gradient-end",
+)
+
+#: FIX-S07 — ordered fallbacks for :func:`theme_token`, tried IN THIS ORDER
+#: against the ACTIVE theme only. Every entry is a token all three palettes
+#: define (asserted by tests/test_launcher_deps_batch.py), so a miss can never
+#: pull a colour from another theme's palette. ``text-primary`` leads because
+#: it is the least semantically loaded: it is "some readable text colour",
+#: which is the right answer for an arbitrary unresolved token.
+_TOKEN_FALLBACK_ORDER: tuple[str, ...] = (
+    "text-primary",
+    "color-primary",
 )
 
 
@@ -56,16 +67,48 @@ def app_gradient_ramp(app) -> List[str]:
 
 
 def theme_token(app, name: str) -> str:
-    """Resolve one design token (``color-delta-up``, ``space-2``, ...) from the
-    app's active theme, falling back to the classic pool then to the token map.
+    """Resolve one design token from the app's ACTIVE theme.
 
-    This is the Python-side consumption path for the design system: markup and
-    inline styles must never hardcode a hex that the palette already owns.
+    FIX-S07 — the fallback chain was a silent contrast lie. The old body was:
+
+        variables = getattr(app, "theme_variables", None) or {}
+        if name in variables:
+            return variables[name]
+        return CLASSIC_THEME_VARIABLES.get(name, "#888888")
+
+    So under ``high-contrast`` — the theme whose whole purpose is to clear
+    WCAG AAA — any token missing from the ACTIVE palette silently rendered a
+    CLASSIC hex, or the hardcoded neutral ``#888888``. Probed at runtime
+    (work/scratch/launcher_deps/probe_suspects_before.log, S-07): removing
+    ``color-primary`` from the high-contrast palette made ``theme_token``
+    return ``#06b6d4``, the classic value, with nothing logged and no test
+    noticing. The palette-level AAA claim is measured on the palette, so a
+    runtime substitution invalidates a guarantee the suite believes it holds.
+
+    Now the ACTIVE theme is the only source. A miss is LOUD (an ERROR naming
+    the token and the theme) and resolves to a token that demonstrably EXISTS
+    in the active palette, so the rendered colour is always one the theme
+    actually authored and always one the contrast suite measured. It never
+    reaches into another theme's palette.
     """
     variables = getattr(app, "theme_variables", None) or {}
     if name in variables:
         return variables[name]
-    return CLASSIC_THEME_VARIABLES.get(name, "#888888")
+    # FIX-S07: never cross palettes. Pick a fallback that the ACTIVE theme
+    # owns, so the colour is one the theme authored and the suite measured.
+    for candidate in _TOKEN_FALLBACK_ORDER:
+        if candidate in variables:
+            logger.error(
+                "theme_token(%r) is MISSING from the active theme; falling "
+                "back to %r. This is a palette gap, not a design choice — the "
+                "active theme must define every token ui/ consumes.",
+                name, candidate)
+            return variables[candidate]
+    logger.error(
+        "theme_token(%r) is MISSING from the active theme and the theme "
+        "defines no known fallback token at all; returning an empty style.",
+        name)
+    return ""
 
 
 def colorize_text_gradient(text: str, colors: List[str]) -> str:

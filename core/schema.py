@@ -12,6 +12,7 @@ Schema supports two formats:
 The validate_profile() function accepts either format.
 """
 
+from datetime import datetime
 from typing import Any, Dict, List, Tuple
 
 
@@ -277,6 +278,15 @@ def _validate_profile_legacy(data: Dict[str, Any], path: str) -> List[str]:
 
     Required keys: name (already checked), defaults (must be dict with
     recognized numeric fields).
+
+    FIX-S06: ``created_at`` is now validated here too. It is OPTIONAL, but
+    when present it must be a string :meth:`BenchmarkProfile.from_dict` can
+    hand to ``datetime.fromisoformat`` — previously a malformed value passed
+    validation and then raised INSIDE the load loop, where the broad
+    ``except Exception`` discarded EVERY profile in the file (probed:
+    work/scratch/launcher_deps/probe_suspects_before.log, S-06 — one bad
+    ``created_at`` left 1 of 2 profiles loaded). Validating it here moves the
+    failure from "lose the whole file" to "lose the one profile".
     """
     errors: List[str] = []
 
@@ -293,6 +303,23 @@ def _validate_profile_legacy(data: Dict[str, Any], path: str) -> List[str]:
                         errors.append(
                             f"{path}.defaults.{field}: expected number, got boolean"
                         )
+
+    # FIX-S06: optional, but when present it must parse.
+    if "created_at" in data:
+        created_at = data["created_at"]
+        if not isinstance(created_at, str):
+            errors.append(
+                f"{path}.created_at: expected ISO-8601 string, "
+                f"got {type(created_at).__name__}"
+            )
+        else:
+            try:
+                datetime.fromisoformat(created_at)
+            except ValueError:
+                errors.append(
+                    f"{path}.created_at: {created_at!r} is not a valid "
+                    "ISO-8601 timestamp"
+                )
 
     return errors
 

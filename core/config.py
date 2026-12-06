@@ -16,7 +16,7 @@ from typing import Any
 from core.atomic_write import atomic_open
 
 logger = logging.getLogger(__name__)
-from core.schema import validate_config
+from core.schema import validate_config, validate_profile
 
 CONFIG_DIR: str = os.path.expanduser("~/.config/wowfactor")
 DEFAULTS_FILE: str = os.path.join(CONFIG_DIR, "defaults.json")
@@ -121,6 +121,23 @@ class ConfigManager:
         Validates loaded JSON against the schema. Malformed configs
         produce a warning and empty profile dict; valid data is
         deserialized into BenchmarkProfile instances.
+
+        FIX-S06 — TWO defects, both about losing user data:
+
+        1. **One bad profile destroyed the whole file.** The per-profile loop
+           sat inside a ``try`` whose ``except Exception`` returned the
+           (empty) accumulator, so a single profile whose ``created_at`` could
+           not be parsed by ``datetime.fromisoformat`` discarded EVERY profile
+           in the file. Probed at runtime
+           (work/scratch/launcher_deps/probe_suspects_before.log, S-06): a
+           two-profile store with one ``"created_at": "nope"`` loaded **1 of
+           2**. Each profile is now deserialized in its own ``try``, so a
+           malformed entry costs that entry and nothing else.
+        2. **The failure was reported with ``print()``.** In a Textual app the
+           terminal belongs to the app; a bare ``print`` writes over the
+           alternate screen buffer the TUI owns and the user never sees it.
+           Both warnings here go to the logger instead, which the app's own
+           logging config captures.
         """
         profiles: dict[str, BenchmarkProfile] = {}
         try:
@@ -128,22 +145,53 @@ class ConfigManager:
                 with open(self.profiles_file) as f:
                     data = json.load(f)
 
-                # Schema-level validation
-                is_valid, errors = validate_config(data)
-                if not is_valid:
-                    error_msg = "; ".join(errors)
-                    print(f"Warning: profiles file failed schema validation: {error_msg}")
+                # FIX-S06: the FILE-level structural gate only. Per-profile
+                # validation used to run inside ``validate_config``, whose
+                # failure returned the empty accumulator and threw away every
+                # profile in the file. Structural problems (not a dict, no
+                # 'profiles' key, 'profiles' not a dict) genuinely do invalidate
+                # the whole file; one malformed profile does not.
+                if (not isinstance(data, dict)
+                        or "profiles" not in data
+                        or not isinstance(data["profiles"], dict)):
+                    _ok, errors = validate_config(data)
+                    logger.warning(
+                        "Profiles file failed structural validation, no "
+                        "profiles loaded from %s: %s",
+                        self.profiles_file, "; ".join(errors))
                     return profiles
 
-                for name, profile_data in data.get("profiles", {}).items():
-                    profiles[name] = BenchmarkProfile.from_dict(profile_data)
+                # FIX-S06: per-profile isolation — a profile that cannot be
+                # validated or deserialized is skipped and named, never allowed
+                # to take the rest of the file with it.
+                store: dict[str, Any] = data["profiles"]
+                for name, profile_data in store.items():
+                    valid, errors = validate_profile(profile_data)
+                    if not valid:
+                        logger.warning(
+                            "Skipping profile %r in %s — failed schema "
+                            "validation (%s). The other %d profile(s) were kept.",
+                            name, self.profiles_file, "; ".join(errors),
+                            len(store) - 1)
+                        continue
+                    try:
+                        profiles[name] = BenchmarkProfile.from_dict(profile_data)
+                    except (ValueError, TypeError, AttributeError, KeyError) as e:
+                        logger.warning(
+                            "Skipping profile %r in %s — could not be loaded "
+                            "(%s: %s). The other %d profile(s) were kept.",
+                            name, self.profiles_file, type(e).__name__, e,
+                            len(store) - 1)
                 logger.info("Loaded %d profiles from %s",
                             len(profiles), self.profiles_file)
         except (OSError, json.JSONDecodeError) as e:
             logger.warning("Could not load profiles file %s: %s",
                            self.profiles_file, e)
         except Exception as e:
-            print(f"Warning: Unexpected error loading profiles: {e}")
+            # Last resort only: the per-profile loop above already contains
+            # the failures that used to land here.
+            logger.warning("Unexpected error loading profiles from %s: %s",
+                           self.profiles_file, e)
 
         return profiles
 
@@ -231,8 +279,11 @@ class ConfigManager:
         # Validate before writing
         is_valid, errors = self.validate_config()
         if not is_valid:
-            error_msg = "; ".join(errors)
-            print(f"Error: profiles failed schema validation — not saving: {error_msg}")
+            # FIX-S06: logger, never print() — in a Textual app the terminal
+            # belongs to the app and a bare print writes over the screen it owns.
+            logger.error(
+                "Profiles failed schema validation — not saving: %s",
+                "; ".join(errors))
             return False
 
         try:

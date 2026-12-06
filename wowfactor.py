@@ -3,6 +3,7 @@
 
 import sys
 import os
+import re
 import subprocess
 import platform
 import logging
@@ -20,45 +21,106 @@ REQUIREMENTS_FILE = "requirements.txt"
 PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
 LOG_DIR = os.path.join(PROJECT_ROOT, "logs")
 LOG_FILE = os.path.join(LOG_DIR, "wowfactor.log")
-# D18 fix (R-16): the textual pin MATCHES what the app verifies — ui/app.py
-# warns unless the installed version starts with "8.". The old ">=0.60.0"
-# pin let pip install a version the app then warned about on every launch.
-# requirements.txt / pyproject.toml carry the same pin (single contract).
-REQUIRED_PACKAGES = [
-# CLOSE-OUT F-7: `rich` was declared NOWHERE and arrived only transitively
-# via textual (14.3.3 in the 3.14 venv, 15.0.0 in the 3.12 build). Rich drives
-# all markup rendering, so R-18's `[neon-green-rank]`-style behaviour is
-# rich-dependent; an undeclared dependency is an unpinned one. The floor is
-# textual 8.2.8's OWN declared requirement (rich>=14.2.0) and the ceiling
-# matches this project's existing major-pin style (textual>=8.0,<9.0). Both
-# 14.3.3 and 15.0.0 are verified working, so the range admits neither regression.
-    "rich>=14.2,<16",
-    "textual>=8.0,<9.0",
-    "psutil>=5.9.0",
-    "py-cpuinfo>=9.0.0",
-    "textual-plotext>=0.6.0",
-    "plotext>=5.0.0",
-]
+# FIX-D01: requirements.txt is part of the SHIPPED contract (git-tracked), so
+# it is resolved against the package root, never the CWD — the same bug class
+# as the log path above.
+REQUIREMENTS_PATH = os.path.join(PROJECT_ROOT, REQUIREMENTS_FILE)
+# FIX-D32 (DEPENDENCY): the launcher no longer AUTHORSHIP the dependency
+# contract. It used to carry a hardcoded REQUIRED_PACKAGES list and rewrite
+# requirements.txt from it on every launch, so the file could silently drift
+# from pyproject.toml (which declares the same dependencies) and from any local
+# edit. Both files are now the single contract and the launcher only READS them;
+# tests/test_launcher_contract.py pins that they agree.
+#: Leading distribution name of a bare PEP 508 requirement line.
+_REQUIREMENT_NAME = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)")
+#
+# The known-good versions live in core.versions.VERIFIED_VERSIONS — the exact
+# set this build was run against — and ui/app.py reads the SAME table, so the
+# "verified against" claim is derived from one list instead of a version prefix.
 
 
 def _ensure_requirements_file() -> None:
-    """D18 fix (R-16): NEVER overwrite requirements.txt on every launch.
+    """Verify the shipped requirements file is present. NEVER author it.
 
-    The old launcher rewrote the file from this hardcoded list on EVERY
-    launch — clobbering local edits and dirtying the repo on each run. The
-    file is now the user-visible dependency contract: create it ONLY when it
-    is missing; otherwise install from the file that exists.
+    FIX-D32: the old launcher created ``requirements.txt`` from a hardcoded
+    ``REQUIRED_PACKAGES`` list whenever it was missing. That list could drift
+    from ``pyproject.toml`` (which declares the same dependencies independently)
+    and from the user's own edits, and the drift was written to disk on every
+    launch. The file is git-tracked and shipped; if it is absent the install is
+    broken, and the honest response is to say so rather than invent a contract.
     """
-    if os.path.exists(REQUIREMENTS_FILE):
-        logging.info("Using existing %s.", REQUIREMENTS_FILE)
+    if os.path.exists(REQUIREMENTS_PATH):
+        logging.info("Using shipped %s.", REQUIREMENTS_FILE)
         return
-    logging.info(
-        "%s missing — creating it from the launcher's REQUIRED_PACKAGES.",
-        REQUIREMENTS_FILE,
+    logging.critical(
+        "Fatal: %s is missing from the project root. It is a shipped, "
+        "git-tracked file — restore it (e.g. `git checkout -- %s`) rather "
+        "than regenerating it from a hardcoded list.",
+        REQUIREMENTS_FILE, REQUIREMENTS_FILE,
     )
-    with open(REQUIREMENTS_FILE, "w") as f:
-        for pkg in REQUIRED_PACKAGES:
-            f.write(f"{pkg}\n")
+    sys.exit(1)
+
+
+def _dependencies_satisfied(venv_python: str) -> bool:
+    """True when every declared distribution is already installed.
+
+    FIX-D32: this is what removes the drift. The old launcher ran
+    ``pip install --upgrade`` on EVERY non-venv launch, so a minor-version jump
+    inside a range pin (``textual>=8.0,<9.0`` -> 8.2 becomes 8.9) landed
+    silently. A satisfied install now skips pip entirely: no network, no
+    resolution, no silent upgrade, and a launch that cannot move the app's
+    dependencies under it.
+    """
+    probe = (
+        "import importlib.metadata as m, sys\n"
+        "want = sys.argv[1:]\n"
+        "missing = []\n"
+        "for d in want:\n"
+        "    try:\n"
+        "        m.version(d)\n"
+        "    except m.PackageNotFoundError:\n"
+        "        missing.append(d)\n"
+        "sys.exit(1 if missing else 0)\n"
+    )
+    # The declared distributions are read FROM the contract file, so this list
+    # cannot drift from it either.
+    dists = _declared_distributions()
+    if not dists:
+        return False
+    try:
+        result = subprocess.run(
+            [venv_python, "-c", probe, *dists],
+            capture_output=True, timeout=60,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        logging.warning("Could not probe installed dependencies: %s", exc)
+        return False
+    return result.returncode == 0
+
+
+def _declared_distributions() -> list:
+    """Distribution names declared by the shipped requirements file.
+
+    Parsed here rather than imported from ``core``: the launcher runs this
+    BEFORE the venv exists, so it must not depend on the venv's packages.
+    Comment lines and option lines (``-r``, ``-e``, ``--index-url``) are
+    skipped; only the leading distribution name of a bare requirement is
+    extracted (``textual>=8.0,<9.0`` -> ``textual``).
+    """
+    names = []
+    try:
+        with open(REQUIREMENTS_PATH, encoding="utf-8") as fh:
+            for raw in fh:
+                line = raw.split("#", 1)[0].strip()
+                if not line or line.startswith("-"):
+                    continue
+                match = _REQUIREMENT_NAME.match(line)
+                if match:
+                    names.append(match.group(1))
+    except OSError as exc:
+        logging.warning("Could not read %s: %s", REQUIREMENTS_FILE, exc)
+    return names
+
 
 
 def _setup_launcher_logging() -> None:
@@ -81,10 +143,10 @@ def check_and_setup_venv_and_launch() -> None:
     """Ensure a virtual environment exists and launch the TUI inside it."""
     _setup_launcher_logging()
 
-    # D18 fix: create requirements.txt ONLY when missing (never clobber).
+    # FIX-D32: verify the shipped contract exists; never author it.
     _ensure_requirements_file()
 
-    venv_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), VENV_DIR)
+    venv_path = os.path.join(PROJECT_ROOT, VENV_DIR)
     venv_python_executable = os.path.join(venv_path, "Scripts", "python.exe") if platform.system() == "Windows" else os.path.join(venv_path, "bin", "python")
 
     # Check if running within a virtual environment
@@ -102,13 +164,30 @@ def check_and_setup_venv_and_launch() -> None:
         else:
             logging.info("Virtual environment already exists at %s.", venv_path)
 
-        logging.info("Installing/Updating dependencies from %s ...", REQUIREMENTS_FILE)
-        try:
-            subprocess.check_call([venv_python_executable, "-m", "pip", "install", "--upgrade", "-r", REQUIREMENTS_FILE])
-            logging.info("Dependencies installed successfully.")
-        except Exception as e:
-            logging.critical("Fatal: Dependency installation failed: %s", e)
-            sys.exit(1)
+        # FIX-D32: install ONLY what is missing, and never with --upgrade.
+        # The old `pip install --upgrade -r requirements.txt` ran on every
+        # launch and silently moved the app to a newer minor version inside
+        # its own range pin; ui/app.py's prefix-only "8." gate then reported
+        # that untested version as verified.
+        if _dependencies_satisfied(venv_python_executable):
+            logging.info(
+                "All declared dependencies are already installed — "
+                "skipping pip (no dependency drift on this launch)."
+            )
+        else:
+            logging.info(
+                "Installing missing dependencies from %s (no --upgrade) ...",
+                REQUIREMENTS_FILE,
+            )
+            try:
+                subprocess.check_call(
+                    [venv_python_executable, "-m", "pip", "install", "-r",
+                     REQUIREMENTS_PATH]
+                )
+                logging.info("Dependencies installed successfully.")
+            except Exception as e:
+                logging.critical("Fatal: Dependency installation failed: %s", e)
+                sys.exit(1)
 
         logging.info("Setup complete. Launching application inside the virtual environment...")
         print("\n" + "=" * 80 + "\nSETUP COMPLETE. LAUNCHING APPLICATION...\n" + "=" * 80)
@@ -121,9 +200,8 @@ def check_and_setup_venv_and_launch() -> None:
             sys.exit(1)
     else:
         # Running inside the virtual environment — launch the TUI
-        project_root = os.path.dirname(os.path.abspath(__file__))
-        if project_root not in sys.path:
-            sys.path.insert(0, project_root)
+        if PROJECT_ROOT not in sys.path:
+            sys.path.insert(0, PROJECT_ROOT)
 
         # Initialise structured logging BEFORE importing core modules
         from core.logging_config import setup_logging as init_logging
@@ -131,12 +209,25 @@ def check_and_setup_venv_and_launch() -> None:
 
         logging.info("Running in a virtual environment. Launching WowFactor TUI ...")
 
-        # Check for system dependencies (e.g. GameMode)
+        # FIX-D32: report drift against the KNOWN-GOOD list (core.versions),
+        # not against a version prefix. This replaces the startswith("8.")
+        # check in ui/app.py, which passed 8.9 untested.
+        try:
+            from core.versions import log_version_audit
+            log_version_audit()
+        except ImportError:
+            logging.warning("Could not import the dependency version audit.")
+
+        # FIX-D07 (HIGH): report GameMode as a FACT. This used to be an
+        # interactive prompt that offered to run `sudo apt install gamemode`
+        # and then slept two seconds on every launch. core.system_deps is now
+        # pure: no stdin, no subprocess, no stdout, no sleep — and it returns
+        # the same string Settings -> DATA renders, so the two cannot disagree.
         try:
             from core.system_deps import check_gamemode
             check_gamemode()
         except ImportError:
-            logging.warning("Could not import system dependency checker.")
+            logging.warning("Could not import the GameMode status checker.")
 
         try:
             import textual

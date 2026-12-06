@@ -6,12 +6,14 @@ column width calculation, and data display standardization.
 
 Performance Notes:
 - Column width calculation: O(n) single-pass algorithm (vs legacy O(n*m))
-- Caching mechanism prevents redundant calculations during screen refreshes
 - Reusable across all data-heavy screens
+
+FIX-D30: the ``DataTableLayoutManager`` caching layer that used to sit here is
+DELETED — zero callers, and two ``hasattr`` tests were the only thing keeping
+it alive. See the tombstone at the foot of this module.
 """
 
 from typing import Dict, List, Optional, Tuple
-from functools import lru_cache
 import re
 
 
@@ -169,80 +171,32 @@ class LayoutOptimizer:
         return len(clean_text)
 
 
-class DataTableLayoutManager:
-    """
-    Manages DataTable layout with caching for performance.
-    
-    Provides optimized column width management and prevents
-    redundant recalculations during screen refreshes.
-    """
-    
-    def __init__(self):
-        self._cache: Dict[str, Tuple[Dict[str, int], float]] = {}
-        self._cache_ttl = 5.0  # Cache validity in seconds
-    
-    @lru_cache(maxsize=128)
-    def get_cached_widths(
-        self,
-        data_hash: str,
-        columns_config: Tuple[Tuple[str, int], ...]
-    ) -> Dict[str, int]:
-        """
-        Get cached column widths based on data hash.
-        
-        Args:
-            data_hash: Hash of the current dataset
-            columns_config: Tuple of (column_key, base_width) pairs
-        
-        Returns:
-            Optimized column width dictionary
-        """
-        # Convert tuple back to dict for processing
-        columns = dict(columns_config)
-        return LayoutOptimizer.calculate_column_widths([], columns)
-    
-    def should_recalculate(self, data_hash: str) -> bool:
-        """
-        Determine if column widths need recalculation.
-        
-        Args:
-            data_hash: Hash of current dataset
-        
-        Returns:
-            True if recalculation is needed
-        """
-        if data_hash not in self._cache:
-            return True
-        
-        cached_time = self._cache[data_hash][1]
-        import time
-        return (time.time() - cached_time) > self._cache_ttl
-    
-    def update_widths(self, data: List[Dict], columns: Dict[str, int]) -> Dict[str, int]:
-        """
-        Update column widths with caching.
-        
-        Args:
-            data: Current dataset
-            columns: Column configuration
-        
-        Returns:
-            Updated width dictionary
-        """
-        import hashlib
-        import time
-        
-        # Create simple hash of data for cache key
-        data_str = str(sorted((k, v) for row in data[:100] for k, v in row.items()))
-        data_hash = hashlib.md5(data_str.encode()).hexdigest()
-        
-        if self.should_recalculate(data_hash):
-            widths = LayoutOptimizer.calculate_column_widths(data, columns)
-            self._cache[data_hash] = (widths, time.time())
-            return widths
-        
-        return self._cache[data_hash][0]
 
+# ============================================================================
+# TOMBSTONE — DataTableLayoutManager DELETED (FIX-D30, dead code)
+# ============================================================================
+#
+# This class had ZERO callers. It was constructed once, at ``ui/app.py``
+# (``self.layout_manager = DataTableLayoutManager()``), and nothing ever read
+# that attribute — verified by grep across the whole repository. Its only
+# "consumers" were two ``hasattr`` assertions that forbade deleting it
+# (tests/test_app_comprehensive.py and tests/test_integration_app_startup.py),
+# which is the audit's own "tests enshrine dead code" anti-pattern: the suite
+# went red on removal, so the dead code could never die.
+#
+# It was also broken in the one respect that mattered. ``get_cached_widths``
+# carried ``@lru_cache`` on an INSTANCE method, so the cache key included
+# ``self`` (retaining every instance forever) while being shared across all of
+# them — and it forwarded ``[]`` as the data argument:
+#
+#     return LayoutOptimizer.calculate_column_widths([], columns)
+#
+# With no rows to measure it could only ever return the BASE widths, i.e. the
+# one answer ``LayoutOptimizer`` gives for free. The caching layer therefore
+# cached a constant.
+#
+# ``LayoutOptimizer`` itself is LIVE and untouched: ``ui/screens/scores.py``
+# calls ``calculate_column_widths`` for real, with real data.
 
 # Legacy compatibility alias - maintains interface for any existing code
 AdjustColumnWidthsAndWrapNames = LayoutOptimizer.calculate_column_widths

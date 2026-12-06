@@ -65,6 +65,7 @@ from core.results import (
     load_results,
     schema_version_label,
 )
+from core.validation import _get_max_threads
 
 from ui.shared import app_gradient_ramp, colorize_text_gradient, WowFactorHeader
 
@@ -699,6 +700,16 @@ class InsightsScreen(BaseScreen):
         # "100.0% · 1.00x") for a scale it could not scale — invented numbers in
         # a table the app labels "accuracy-grade". Not computable now renders as
         # an explicit "no baseline" row; the measured avg_ops is still shown.
+        #
+        # FIX-S13: the validator caps threads at ``multiprocessing.cpu_count()``,
+        # but the corpus holds records the CURRENT UI cannot produce — probed
+        # (work/scratch/launcher_deps/probe_suspects_before.log, S-13): 100 real
+        # records carry ``num_threads: 128`` while this machine reports 32 cores
+        # and ``Validation().validate_threads("128")`` refuses it. Reporting an
+        # efficiency/speedup for a configuration the app will not run, with
+        # nothing marking it, reads as "you can do this here". Those rows now
+        # say so.
+        max_threads = _get_max_threads()
         for version in versions_present:
             label = schema_version_label(version)
             efficiency = engine.get_thread_efficiency(
@@ -709,19 +720,30 @@ class InsightsScreen(BaseScreen):
                 info = efficiency[threads]
                 eff_pct = info.get("efficiency_pct")
                 speedup = info.get("speedup")
+                # FIX-S13: a thread count above this machine's cap is a
+                # measurement of hardware the current UI cannot configure.
+                beyond_cap = (
+                    isinstance(threads, int) and threads > max_threads
+                )
+                cap_note = (
+                    f" · {threads} > this machine's {max_threads}-core cap "
+                    "(not reproducible here)" if beyond_cap else ""
+                )
                 if eff_pct is None or speedup is None:
                     reliability.add_row(
                         "Thread scaling", f"{threads} thread(s)", label,
                         f"— efficiency · — speedup · "
                         f"avg {info['avg_ops']:,.0f} ops/sec "
-                        f"({info.get('baseline_reason', 'no baseline')})",
+                        f"({info.get('baseline_reason', 'no baseline')})"
+                        f"{cap_note}",
                     )
                     continue
                 reliability.add_row(
                     "Thread scaling", f"{threads} thread(s)", label,
                     f"{eff_pct:.1f}% efficiency · "
                     f"{speedup:.2f}x speedup · "
-                    f"avg {info['avg_ops']:,.0f} ops/sec",
+                    f"avg {info['avg_ops']:,.0f} ops/sec"
+                    f"{cap_note}",
                 )
 
         # First→last improvement PER SCALE (engine.get_improvement_percentage).

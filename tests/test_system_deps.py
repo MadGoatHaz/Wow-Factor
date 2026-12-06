@@ -1,305 +1,203 @@
-"""Tests for core/system_deps.py — gamemode detection and package manager discovery.
+"""Tests for core/system_deps.py — GameMode availability as a FACT.
 
-Covers:
-  - Non-Linux early return
-  - gamemoded found / not found
-  - Package manager detection (apt, dnf, pacman, zypper, none)
-  - Interactive install: success, failure, decline, EOFError
-  - Print output content
+FIX-D07 (LAUNCHER, HIGH — security/UX). This file used to have 20 tests, and
+TEN of them pinned the defect that has now been deleted:
+
+    test_detects_apt_package_manager      test_install_success_path
+    test_detects_pacman_package_manager   test_install_failure_calledprocesserror
+    test_detects_dnf_package_manager      test_user_declines_install
+    test_detects_zypper_package_manager   test_non_interactive_eoferror_handled
+    test_no_package_manager_detected      test_prints_missing_dependency_banner
+    test_priority_order_apt_before_pacman test_install_generic_exception_handled
+
+Those tests asserted that the launcher discovers a package manager, prints a
+``MISSING DEPENDENCY`` banner to stdout, prompts on stdin, and — when the user
+answers ``y`` — runs ``subprocess.check_call(['sudo', 'apt', 'install',
+'gamemode'])``. They are DELETED, not repaired: they describe behaviour the
+task requires to stop existing, and repairing them would mean re-implementing
+the sudo install to keep them green. That is the "tests enshrine dead code"
+anti-pattern in its most expensive form — the suite would go red on the fix.
+
+What remains is the contract that replaced it: GameMode availability is ONE
+string, resolved by ONE pure function, read by the launcher AND by
+``Settings -> DATA`` so the two cannot disagree (they used to: the launcher
+shouted about a missing dependency while the screen calmly said
+"not installed (optional)").
+
+Every test here is DISCRIMINATING — each fails against the pre-fix source.
+Runtime evidence: work/scratch/launcher_deps/probe_d07_d32_before.log (8 FAIL)
+and probe_d07_d32_after.log (28 PASS / 0 FAIL).
 """
+
+from __future__ import annotations
+
+import io
+import time
 import unittest
-from unittest.mock import patch, MagicMock, call
-from io import StringIO
-import logging
-from core.system_deps import check_gamemode
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest.mock import patch
+
+from core.system_deps import (
+    STATUS_AVAILABLE,
+    STATUS_MISSING,
+    STATUS_NA,
+    check_gamemode,
+    gamemode_status,
+)
+
+SOURCE = Path(__file__).resolve().parent.parent / "core" / "system_deps.py"
 
 
-class TestCheckGamemode(unittest.TestCase):
-    """Test suite for check_gamemode()."""
-
-    # ---------------------------------------------------------------------
-    # Platform guard
-    # ---------------------------------------------------------------------
+class TestGamemodeStatus(unittest.TestCase):
+    """The single non-interactive fact resolver."""
 
     @patch('platform.system', return_value='Darwin')
-    def test_returns_none_on_macos(self, mock_system):
-        """check_gamemode() returns None on macOS."""
-        result = check_gamemode()
-        self.assertIsNone(result)
+    def test_non_linux_is_na(self, mock_system):
+        self.assertEqual(gamemode_status(), STATUS_NA)
 
     @patch('platform.system', return_value='Windows')
-    def test_returns_none_on_windows(self, mock_system):
-        """check_gamemode() returns None on Windows."""
-        result = check_gamemode()
-        self.assertIsNone(result)
-
-    # ---------------------------------------------------------------------
-    # gamemoded found
-    # ---------------------------------------------------------------------
+    def test_windows_is_na(self, mock_system):
+        self.assertEqual(gamemode_status(), STATUS_NA)
 
     @patch('platform.system', return_value='Linux')
-    @patch('shutil.which')
-    def test_returns_none_when_gamemoded_found(self, mock_which, mock_system):
-        """check_gamemode() returns None when gamemoded is on PATH."""
-        mock_which.return_value = '/usr/bin/gamemoded'
-        result = check_gamemode()
-        self.assertIsNone(result)
-
-    @patch('platform.system', return_value='Linux')
-    @patch('shutil.which')
-    def test_logs_info_when_gamemoded_found(self, mock_which, mock_system):
-        """Info log is emitted when gamemoded is detected."""
-        mock_which.return_value = '/usr/bin/gamemoded'
-        with patch('core.system_deps.logging.info') as mock_info:
-            check_gamemode()
-            mock_info.assert_called_once_with(
-                "GameMode daemon (gamemoded) detected."
-            )
-
-    # ---------------------------------------------------------------------
-    # gamemoded not found — logging
-    # ---------------------------------------------------------------------
+    @patch('shutil.which', return_value='/usr/bin/gamemoded')
+    def test_gamemoded_present_is_available(self, mock_which, mock_system):
+        self.assertEqual(gamemode_status(), STATUS_AVAILABLE)
 
     @patch('platform.system', return_value='Linux')
     @patch('shutil.which', return_value=None)
-    def test_logs_warning_when_gamemoded_not_found(self, mock_which, mock_system):
-        """Warning log is emitted when gamemoded is missing."""
-        with patch('core.system_deps.logging.warning') as mock_warn:
-            with patch('builtins.input', side_effect=EOFError):
-                check_gamemode()
-            mock_warn.assert_called_once_with(
-                "GameMode daemon (gamemoded) not found."
-            )
-
-    # ---------------------------------------------------------------------
-    # Package manager detection
-    # ---------------------------------------------------------------------
+    def test_gamemoded_absent_is_optional(self, mock_which, mock_system):
+        """The exact string Settings -> DATA has always rendered (R-16)."""
+        self.assertEqual(gamemode_status(), STATUS_MISSING)
+        self.assertEqual(STATUS_MISSING, "not installed (optional)")
 
     @patch('platform.system', return_value='Linux')
     @patch('shutil.which')
-    def test_detects_apt_package_manager(self, mock_which, mock_system):
-        """apt is detected when present on PATH."""
-        def which_side_effect(name):
-            if name == 'apt':
-                return '/usr/bin/apt'
-            return None
-
-        mock_which.side_effect = which_side_effect
-        captured = StringIO()
-        with patch('sys.stdout', captured):
-            with patch('builtins.input', side_effect=EOFError):
-                check_gamemode()
-
-        output = captured.getvalue()
-        self.assertIn('apt install gamemode', output)
-
-    @patch('platform.system', return_value='Linux')
-    @patch('shutil.which')
-    def test_detects_pacman_package_manager(self, mock_which, mock_system):
-        """pacman is detected when present on PATH."""
-        def which_side_effect(name):
-            if name == 'pacman':
-                return '/usr/bin/pacman'
-            return None
-
-        mock_which.side_effect = which_side_effect
-        captured = StringIO()
-        with patch('sys.stdout', captured):
-            with patch('builtins.input', side_effect=EOFError):
-                check_gamemode()
-
-        output = captured.getvalue()
-        self.assertIn('pacman -S gamemode', output)
-
-    @patch('platform.system', return_value='Linux')
-    @patch('shutil.which')
-    def test_detects_dnf_package_manager(self, mock_which, mock_system):
-        """dnf is detected when present on PATH."""
-        def which_side_effect(name):
-            if name == 'dnf':
-                return '/usr/bin/dnf'
-            return None
-
-        mock_which.side_effect = which_side_effect
-        captured = StringIO()
-        with patch('sys.stdout', captured):
-            with patch('builtins.input', side_effect=EOFError):
-                check_gamemode()
-
-        output = captured.getvalue()
-        self.assertIn('dnf install gamemode', output)
-
-    @patch('platform.system', return_value='Linux')
-    @patch('shutil.which')
-    def test_detects_zypper_package_manager(self, mock_which, mock_system):
-        """zypper is detected when present on PATH."""
-        def which_side_effect(name):
-            if name == 'zypper':
-                return '/usr/bin/zypper'
-            return None
-
-        mock_which.side_effect = which_side_effect
-        captured = StringIO()
-        with patch('sys.stdout', captured):
-            with patch('builtins.input', side_effect=EOFError):
-                check_gamemode()
-
-        output = captured.getvalue()
-        self.assertIn('zypper install gamemode', output)
+    def test_only_gamemoded_is_ever_looked_up(self, mock_which, mock_system):
+        """No package-manager discovery survives — it fed the sudo install."""
+        mock_which.return_value = None
+        gamemode_status()
+        self.assertEqual([c.args[0] for c in mock_which.call_args_list],
+                         ['gamemoded'])
 
     @patch('platform.system', return_value='Linux')
     @patch('shutil.which', return_value=None)
-    def test_no_package_manager_detected(self, mock_which, mock_system):
-        """Manual install message printed when no known PM is found."""
-        captured = StringIO()
-        with patch('sys.stdout', captured):
-            with patch('builtins.input', side_effect=EOFError):
-                check_gamemode()
-
-        output = captured.getvalue()
-        self.assertIn('install', output.lower())
-        self.assertIn('manually', output)
-
-    # ---------------------------------------------------------------------
-    # Interactive install flow
-    # ---------------------------------------------------------------------
+    def test_the_status_is_logged_not_printed(self, mock_which, mock_system):
+        """The launch path writes to the log, never to the user's terminal."""
+        captured = io.StringIO()
+        with patch('core.system_deps.logger.info') as mock_info:
+            with redirect_stdout(captured):
+                status = check_gamemode()
+        self.assertEqual(status, STATUS_MISSING)
+        mock_info.assert_called_once()
+        self.assertIn("GameMode", mock_info.call_args.args[0])
+        self.assertEqual(captured.getvalue(), "")
 
     @patch('platform.system', return_value='Linux')
-    @patch('shutil.which')
-    def test_install_success_path(self, mock_which, mock_system):
-        """User answers 'y' and subprocess succeeds."""
-        def which_side_effect(name):
-            if name == 'apt':
-                return '/usr/bin/apt'
-            return None
+    @patch('shutil.which', return_value='/usr/bin/gamemoded')
+    def test_check_gamemode_returns_the_status(self, mock_which, mock_system):
+        with patch('core.system_deps.logger.info'):
+            self.assertEqual(check_gamemode(), STATUS_AVAILABLE)
 
-        mock_which.side_effect = which_side_effect
-        captured = StringIO()
-        with patch('sys.stdout', captured):
-            with patch('builtins.input', return_value='y'):
-                with patch('subprocess.check_call') as mock_call:
-                    check_gamemode()
 
-        mock_call.assert_called_once_with(['sudo', 'apt', 'install', 'gamemode'])
-        self.assertIn('Installation successful', captured.getvalue())
+class TestLauncherPathIsInert(unittest.TestCase):
+    """D-07: nothing in the launch path may touch the system or the terminal."""
 
     @patch('platform.system', return_value='Linux')
-    @patch('shutil.which')
-    def test_install_failure_calledprocesserror(self, mock_which, mock_system):
-        """User answers 'y' but subprocess raises CalledProcessError."""
-        import subprocess
+    @patch('shutil.which', return_value=None)
+    def test_no_prompt_no_install_no_stdout_no_sleep(self, mock_which,
+                                                     mock_system):
+        """The pre-fix behaviour, asserted absent at runtime.
 
-        def which_side_effect(name):
-            if name == 'apt':
-                return '/usr/bin/apt'
-            return None
+        Pre-fix this raised ``AssertionError: input() called at launch`` and
+        then slept two seconds; the banner went to stdout.
+        """
+        import core.system_deps as sd
 
-        mock_which.side_effect = which_side_effect
-        captured = StringIO()
-        with patch('sys.stdout', captured):
-            with patch('builtins.input', return_value='y'):
-                with patch('subprocess.check_call',
-                           side_effect=subprocess.CalledProcessError(1, 'apt')):
-                    check_gamemode()
+        def _no_subprocess(*a, **k):
+            raise AssertionError(f"subprocess spawned at launch: {a}")
 
-        output = captured.getvalue()
-        self.assertIn('Installation failed', output)
+        captured = io.StringIO()
+        started = time.monotonic()
+        with patch('builtins.input',
+                   side_effect=AssertionError("input() at launch")), \
+             patch.object(sd, 'subprocess',
+                          __import__('unittest.mock', fromlist=['MagicMock']
+                                       ).MagicMock(check_call=_no_subprocess,
+                                                   run=_no_subprocess),
+                          create=True), \
+             patch('time.sleep',
+                   side_effect=AssertionError("sleep() at launch")), \
+             redirect_stdout(captured):
+            status = check_gamemode()
+        elapsed = time.monotonic() - started
+        self.assertEqual(captured.getvalue(), "")
+        self.assertLess(elapsed, 0.5,
+                        f"the launch blocked for {elapsed:.2f}s")
+        self.assertEqual(status, STATUS_MISSING)
 
-    @patch('platform.system', return_value='Linux')
-    @patch('shutil.which')
-    def test_user_declines_install(self, mock_which, mock_system):
-        """User answers 'n' — no subprocess call made."""
-        def which_side_effect(name):
-            if name == 'apt':
-                return '/usr/bin/apt'
-            return None
+    def test_module_source_has_no_install_surface(self):
+        """AST, not grep: the docstring legitimately NAMES the deleted defect."""
+        import ast
 
-        mock_which.side_effect = which_side_effect
-        with patch('subprocess.check_call') as mock_call:
-            with patch('builtins.input', return_value='n'):
-                check_gamemode()
+        tree = ast.parse(SOURCE.read_text())
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef,
+                                 ast.AsyncFunctionDef)):
+                body = getattr(node, "body", None)
+                if (body and isinstance(body[0], ast.Expr)
+                        and isinstance(body[0].value, ast.Constant)
+                        and isinstance(body[0].value.value, str)):
+                    node.body = body[1:]
 
-        mock_call.assert_not_called()
+        calls = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                func = node.func
+                name = (func.id if isinstance(func, ast.Name)
+                        else getattr(func, "attr", ""))
+                calls.append(name)
+        for forbidden in ("input", "print"):
+            self.assertNotIn(forbidden, calls,
+                             f"{forbidden}() is callable from the launch path")
+        self.assertNotIn("sleep", calls)
 
-    @patch('platform.system', return_value='Linux')
-    @patch('shutil.which')
-    def test_non_interactive_eoferror_handled(self, mock_which, mock_system):
-        """EOFError from input() is gracefully caught."""
-        def which_side_effect(name):
-            if name == 'apt':
-                return '/usr/bin/apt'
-            return None
+        literals = [n.value for n in ast.walk(tree)
+                    if isinstance(n, ast.Constant) and isinstance(n.value, str)]
+        self.assertFalse([s for s in literals if "sudo" in s.lower()],
+                         "a sudo install command survived in executable code")
+        self.assertFalse(
+            [n for n in ast.walk(tree)
+             if isinstance(n, ast.Attribute)
+             and n.attr in ("check_call", "run", "Popen", "call")],
+            "the module still reaches subprocess")
 
-        mock_which.side_effect = which_side_effect
-        # Should not raise — EOFError is caught inside check_gamemode
-        with patch('builtins.input', side_effect=EOFError):
-            check_gamemode()
 
-    # ---------------------------------------------------------------------
-    # Print output structure
-    # ---------------------------------------------------------------------
+class TestSettingsAgreesWithTheLauncher(unittest.TestCase):
+    """D-07's contradiction: two surfaces, two truths about one fact."""
 
-    @patch('platform.system', return_value='Linux')
-    @patch('shutil.which')
-    def test_prints_missing_dependency_banner(self, mock_which, mock_system):
-        """Output contains the MISSING DEPENDENCY header."""
-        def which_side_effect(name):
-            if name == 'pacman':
-                return '/usr/bin/pacman'
-            return None
+    def test_settings_reads_the_same_function(self):
+        from ui.screens import settings as settings_mod
 
-        mock_which.side_effect = which_side_effect
-        captured = StringIO()
-        with patch('sys.stdout', captured):
-            with patch('builtins.input', side_effect=EOFError):
-                check_gamemode()
-
-        output = captured.getvalue()
-        self.assertIn('MISSING DEPENDENCY', output)
-        self.assertIn('GameMode', output)
-
-    @patch('platform.system', return_value='Linux')
-    @patch('shutil.which')
-    def test_priority_order_apt_before_pacman(self, mock_which, mock_system):
-        """When both apt and pacman exist, apt wins (dict iteration order)."""
-        def which_side_effect(name):
-            if name == 'gamemoded':
-                return None  # gamemoded NOT found, so we proceed to PM detection
-            return '/usr/bin/' + name  # all PMs found
-
-        mock_which.side_effect = which_side_effect
-        captured = StringIO()
-        with patch('sys.stdout', captured):
-            with patch('builtins.input', side_effect=EOFError):
-                check_gamemode()
-
-        output = captured.getvalue()
-        # apt comes first in the pkg_managers dict iteration order
-        self.assertIn('apt install gamemode', output)
-
-    # ---------------------------------------------------------------------
-    # Exception during install (generic)
-    # ---------------------------------------------------------------------
+        self.assertTrue(hasattr(settings_mod, "gamemode_status"))
+        self.assertIs(settings_mod.gamemode_status, gamemode_status)
 
     @patch('platform.system', return_value='Linux')
-    @patch('shutil.which')
-    def test_install_generic_exception_handled(self, mock_which, mock_system):
-        """A generic exception during install is caught and reported."""
-        def which_side_effect(name):
-            if name == 'apt':
-                return '/usr/bin/apt'
-            return None
+    @patch('shutil.which', return_value=None)
+    def test_settings_still_renders_the_honest_string(self, mock_which,
+                                                      mock_system):
+        from ui.screens.settings import _gamemode_status
 
-        mock_which.side_effect = which_side_effect
-        captured = StringIO()
-        with patch('sys.stdout', captured):
-            with patch('builtins.input', return_value='y'):
-                with patch('subprocess.check_call',
-                           side_effect=RuntimeError('disk full')):
-                    check_gamemode()
+        self.assertEqual(_gamemode_status(), STATUS_MISSING)
 
-        output = captured.getvalue()
-        self.assertIn('error occurred', output.lower())
+    @patch('platform.system', return_value='Linux')
+    @patch('shutil.which', return_value='/usr/bin/gamemoded')
+    def test_settings_renders_available_when_present(self, mock_which,
+                                                     mock_system):
+        from ui.screens.settings import _gamemode_status
+
+        self.assertEqual(_gamemode_status(), STATUS_AVAILABLE)
 
 
 if __name__ == '__main__':

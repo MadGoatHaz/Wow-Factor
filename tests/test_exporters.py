@@ -767,20 +767,60 @@ class TestAnalyticsExporter:
         except Exception:
             pass  # Method may not be implemented
 
-    def test_export_summary_text_report(self, analytics_sample_data):
-        """Test export of summary text report."""
-        with tempfile.NamedTemporaryFile(suffix='.txt', delete=True) as f:
-            temp_file = f.name
-        
-        AnalyticsExporter.export_summary_text_report(analytics_sample_data, temp_file)
-        
-        assert os.path.exists(temp_file)
-        
-        with open(temp_file, 'r') as f:
+    def test_export_summary_text_report(self, tmp_path):
+        """FIX-D31: the REAL report shape, not a fabricated fixture.
+
+        This test fed ``analytics_sample_data`` — ``total_benchmarks`` /
+        ``avg_score`` / ``best_cpu``, keys no report has ever carried — and
+        asserted only that the file was non-empty. That fixture matched the
+        EXPORTER's fiction, which is why the all-zeros summary was invisible.
+        It now builds a report in the shape
+        ``AnalyticsEngine.generate_summary_report`` actually returns.
+        """
+        from core.exporters import AnalyticsExporter
+
+        report = {
+            "generated_at": "2026-01-01T00:00:00",
+            "overall_statistics": {
+                "total_samples": 10,
+                "cpu_model_count": 2,
+                "platform_count": 1,
+                "overall_mean_ops": 1_500_000.0,
+                "overall_median_ops": 1_400_000.0,
+                "overall_std_dev": 250_000.0,
+                "overall_min_ops": 1_000_000.0,
+                "overall_max_ops": 2_000_000.0,
+                "cpu_models": ["Alpha CPU", "Beta CPU"],
+                "platforms": ["Linux"],
+            },
+            "cpu_model_stats": {
+                "Alpha CPU": {"count": 5, "mean": 1_000_000.0,
+                              "median": 1_000_000.0, "std_dev": None,
+                              "min": 1_000_000.0, "max": 1_000_004.0},
+                "Beta CPU": {"count": 5, "mean": 2_000_000.0,
+                             "median": 2_000_000.0, "std_dev": None,
+                             "min": 2_000_000.0, "max": 2_000_004.0},
+            },
+            "platform_summaries": {},
+            "trends": {"Alpha CPU": {"trend_direction": "improving",
+                                     "change_percent": 4.0,
+                                     "confidence": "high"}},
+            "comparisons": {},
+        }
+        temp_file = str(tmp_path / "summary.txt")
+
+        AnalyticsExporter.export_summary_text_report(report, temp_file)
+
+        with open(temp_file, 'r', encoding='utf-8') as f:
             content = f.read()
-        
-        # Should contain summary text
-        assert len(content) > 0
+
+        # The real values reach the file; nothing is fabricated as zero.
+        assert "Total Samples: 10" in content
+        assert "Mean Score: 1,500,000.0 ops/sec" in content
+        assert "Alpha CPU" in content and "Beta CPU" in content
+        assert "IMPROVING" in content
+        # A std_dev the engine could not compute stays "not reported".
+        assert "Std Dev: not reported" in content
 
     def test_analytics_export_empty_data(self):
         """Test analytics export handles empty data gracefully."""

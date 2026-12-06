@@ -509,13 +509,36 @@ class TestStatusDisplayCleared:
 
 
 class TestRichIsPinned:
+    #: FIX-D32: ``wowfactor.py`` was REMOVED from this list. F-7 required the
+    #: launcher to declare ``rich`` explicitly, which it did by carrying a
+    #: hardcoded ``REQUIRED_PACKAGES`` list — and D-32 showed that list is
+    #: exactly the drift hazard (it could disagree with pyproject.toml, and the
+    #: launcher rewrote requirements.txt from it on every launch). The contract
+    #: now lives ONLY in the two files that own it; the launcher READS them.
+    #: ``TestD32NoDependencyDrift`` in tests/test_launcher_deps_batch.py pins
+    #: that the launcher neither authors nor duplicates the list.
     @pytest.mark.parametrize(
-        "relative", ["pyproject.toml", "requirements.txt", "wowfactor.py"]
+        "relative", ["pyproject.toml", "requirements.txt"]
     )
     def test_rich_floor_declared(self, relative):
         root = Path(__file__).resolve().parent.parent
         text = (root / relative).read_text()
         assert "rich>=" in text, f"{relative} does not declare a rich floor"
+
+    def test_launcher_consumes_the_contract_instead_of_duplicating_it(self):
+        """F-7's intent survives: rich is declared, and the launcher reads it."""
+        import ast
+
+        root = Path(__file__).resolve().parent.parent
+        launcher_path = root / "wowfactor.py"
+        tree = ast.parse(launcher_path.read_text())
+        # AST, not grep: the launcher's COMMENT legitimately names the list it
+        # stopped carrying.
+        assert not [n for n in ast.walk(tree)
+                    if isinstance(n, ast.Name) and n.id == "REQUIRED_PACKAGES"], \
+            "the launcher still carries its own dependency list"
+        assert "requirements.txt" in launcher_path.read_text(), \
+            "the launcher no longer reads the shipped contract"
 
     def test_declared_floor_matches_textuals_own_requirement(self):
         """The floor is textual 8.2.8's OWN rich requirement, not a guess."""

@@ -623,6 +623,12 @@ class ScoresScreen(BaseScreen):
         button = self.query_one("#export_button", Button)
         button.disabled = True
         button.label = "EXPORTING…"
+        # FIX-S14: keep the reference (as InsightsScreen._export_report_done
+        # already does) so the callback never has to QUERY for the button.
+        # Assigned BEFORE the worker starts: the callback lands via
+        # call_from_thread on the UI thread after this handler returns, and by
+        # then the screen may have been popped.
+        self._export_button = button
         self.run_worker(
             lambda: self._export_worker(payload, str(fmt), prefix),
             thread=True,
@@ -640,9 +646,18 @@ class ScoresScreen(BaseScreen):
 
     def _export_done(self, path: str | None, error: str | None) -> None:
         self._exporting = False
-        button = self.query_one("#export_button", Button)
-        button.disabled = False
-        button.label = "Export"
+        # FIX-S14: NO query_one. An export that completes after the screen has
+        # been popped used to raise NoMatches inside a call_from_thread
+        # callback — the same fatal funnel as the DuplicateIds crash. Probed at
+        # runtime (work/scratch/launcher_deps/probe_suspects_before.log, S-14):
+        # "_export_done after the screen is popped -> NoMatches: No nodes match
+        # '#export_button' on ScoresScreen()". The button reference is held
+        # instead, so a popped screen simply leaves it alone; the user-facing
+        # notify still fires, because the export really did happen.
+        button = getattr(self, "_export_button", None)
+        if button is not None:
+            button.disabled = False
+            button.label = "Export"
         if path is not None:
             self.app.notify(f"Exported to {path}", severity="success", timeout=10)
         else:

@@ -53,11 +53,33 @@ class TestAppInstantiation:
         from ui.app import WowFactorTUI
         assert len(WowFactorTUI.SCREENS) == 10
 
-    def test_app_has_layout_manager_attr(self):
-        """App instance has layout_manager after instantiation."""
+    def test_app_has_no_dead_layout_manager(self):
+        """FIX-D30: the dead ``layout_manager`` is GONE, and the live width
+        path still works.
+
+        This used to be ``assert hasattr(app, 'layout_manager')`` — an
+        assertion that pinned dead code in place. ``DataTableLayoutManager``
+        had zero callers; the attribute was written once and never read. The
+        replacement asserts the two things that actually matter: the zombie is
+        deleted, and ``LayoutOptimizer.calculate_column_widths`` — the real
+        width calculator ``ui/screens/scores.py`` calls — still returns sane
+        widths for real data.
+        """
         from ui.app import WowFactorTUI
+        from ui.layout_utils import LayoutOptimizer
+
         app = WowFactorTUI()
-        assert hasattr(app, 'layout_manager')
+        assert not hasattr(app, 'layout_manager')
+
+        import ui.layout_utils as layout_utils
+        assert not hasattr(layout_utils, 'DataTableLayoutManager')
+
+        widths = LayoutOptimizer.calculate_column_widths(
+            [{"ops": "1,234,567"}, {"ops": "99"}],
+            {"ops": 12, "cpu": 20},
+        )
+        assert set(widths) == {"ops", "cpu"}
+        assert all(isinstance(w, int) and w > 0 for w in widths.values())
 
     def test_app_on_mount_defines_push_screen(self):
         """App on_mount calls navigation.initialize and push_screen."""

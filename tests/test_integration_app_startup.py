@@ -76,13 +76,18 @@ class TestAppInstantiation:
     """Tests verifying the WowFactorTUI app creates correctly."""
 
     def test_app_creates_without_error(self):
-        """App instantiates with no exceptions."""
+        """App instantiates with no exceptions.
+
+        FIX-D30: the ``layout_manager`` hasattr assertion that used to sit here
+        pinned a class with ZERO callers (``DataTableLayoutManager``). It is
+        deleted; this now asserts the LIVE surface the app actually exposes.
+        """
         from ui.app import WowFactorTUI
 
         app = WowFactorTUI()
         assert app is not None
         assert hasattr(app, 'navigation')
-        assert hasattr(app, 'layout_manager')
+        assert not hasattr(app, 'layout_manager')
 
     def test_app_has_css_path(self):
         """App.CSS_PATH points to 'styles.tcss' (relative path)."""

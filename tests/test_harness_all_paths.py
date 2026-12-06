@@ -499,15 +499,58 @@ class TestCoreExporters:
         assert os.path.exists("test_harness_comparison.json")
         os.remove("test_harness_comparison.json")
 
-    def test_analytics_exporter_summary_text(self):
+    def test_analytics_exporter_summary_text(self, tmp_path):
+        """FIX-D31: fed the REAL report, not a fabricated one.
+
+        This test used to build ``{"overall_statistics": {"count": 10, "mean":
+        500, ...}}`` by hand — keys ``generate_summary_report`` has never
+        produced — and assert only that a file appeared. That is exactly how
+        the all-zeros summary survived: the fixture matched the EXPORTER's
+        fiction instead of the engine's real contract, so nothing ever fed the
+        two together. It now runs the engine against a throwaway corpus and
+        asserts the real numbers reach the file.
+        """
+        from core.analytics_engine import AnalyticsEngine
         from core.exporters import AnalyticsExporter
-        report_data = {
-            "generated_at": "2025-01-01",
-            "overall_statistics": {"count": 10, "mean": 500, "median": 500, "std_dev": 10, "min": 100, "max": 900},
-        }
-        AnalyticsExporter.export_summary_text_report(report_data, "test_harness_summary.txt")
-        assert os.path.exists("test_harness_summary.txt")
-        os.remove("test_harness_summary.txt")
+
+        import core.benchmark as benchmark_mod
+        import json as _json
+
+        corpus = tmp_path / "benchmark_results"
+        corpus.mkdir()
+        for i in range(5):
+            (corpus / f"results_d31_{i}.json").write_text(_json.dumps({
+                "timestamp": f"2026-01-0{i + 1} 12:00:00",
+                "duration_seconds": 1.0,
+                "total_operations": 1_000_000 + i,
+                "ops_per_second": 1_000_000 + i,
+                "num_threads": 1,
+                "system": {"platform": "Linux",
+                           "processor_model": "Alpha CPU",
+                           "processor_frequency": 4500.0},
+            }))
+        old_dir = benchmark_mod.BENCHMARK_DIR
+        old_cache = dict(benchmark_mod._cache)
+        try:
+            benchmark_mod.BENCHMARK_DIR = str(corpus)
+            with benchmark_mod._CACHE_LOCK:
+                benchmark_mod._cache.clear()
+            report = AnalyticsEngine().generate_summary_report(schema_version=1)
+        finally:
+            benchmark_mod.BENCHMARK_DIR = old_dir
+            with benchmark_mod._CACHE_LOCK:
+                benchmark_mod._cache.clear()
+                benchmark_mod._cache.update(old_cache)
+
+        out = tmp_path / "summary.txt"
+        AnalyticsExporter.export_summary_text_report(report, str(out))
+        assert out.exists()
+        text = out.read_text()
+        # The REAL keys are consumed and the REAL values are present.
+        assert "Total Samples: 5" in text
+        assert "Alpha CPU" in text
+        assert "Mean Score: 0.0 ops/sec" not in text
+        assert "not reported" not in text
 
 
 class TestCoreComparator:

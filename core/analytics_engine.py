@@ -11,9 +11,47 @@ from collections import defaultdict
 import statistics
 
 from core.benchmark import _get_all_valid_scores, BENCHMARK_DIR
-from core.results import schema_version_label, schema_version_of
+from core.results import (
+    TIMESTAMP_FORMAT,
+    schema_version_label,
+    schema_version_of,
+)
 
 logger = logging.getLogger(__name__)
+
+
+# ============================================================================
+# THE ONE DEFINITION OF "WHEN DID THIS RUN HAPPEN" (FIX-S01)
+# ============================================================================
+#
+# ``detect_trend`` and ``get_time_series_data`` were the ONLY two readers in
+# this module that touched a record's timestamp directly:
+#
+#     cpu_data = [(s['timestamp'], s['ops_per_second']) for s in scores ...]
+#     cpu_data.sort(key=lambda x: datetime.strptime(x[0], TIMESTAMP_FORMAT))
+#
+# Every other engine method reads through ``.get()`` defensively. These two did
+# not, so one record with a missing, null, or non-``TIMESTAMP_FORMAT``
+# timestamp raised out of the whole call. Probed at runtime
+# (work/scratch/launcher_deps/probe_suspects_before.log, S-01):
+#
+#     null-ts      -> TypeError  (strptime() argument 1 must be str, not None)
+#     absent-ts    -> KeyError   ('timestamp')
+#     malformed-ts -> ValueError (time data "not-a-timestamp" does not match)
+#     iso8601-ts   -> ValueError (a perfectly reasonable "2026-01-01T12:00:00")
+#
+# and it is reachable in production: ``generate_summary_report`` ->
+# ``get_all_trends`` -> ``detect_trend`` is the Insights Export path, whose
+# worker catches the exception and shows the user
+# "Report export failed: <raw exception>" — one bad record in 4056 and the
+# ENTIRE report is lost, with no indication which record caused it.
+#
+# The fix parses ONCE, through the SAME format constant ``core.results``
+# uses, and DROPS the unparseable record instead of the report. Dropping is
+# disclosed: the trend result carries ``skipped_records`` so a consumer can
+# tell "no trend" from "a trend computed over fewer points than the corpus
+# holds". A well-formed corpus is untouched — the control case in the probe
+# returns exactly the values it returned before.
 
 
 # ============================================================================
@@ -81,6 +119,49 @@ def sample_std_dev(values) -> Optional[float]:
 #: "stable", so the module's two trend classifiers now share one meaning of
 #: "no real change" instead of one being an absolute 0.1 ops/sec-per-second.
 FLAT_RELATIVE_THRESHOLD_PCT: float = 2.0
+
+
+def parse_run_timestamp(value: Any) -> Optional[datetime]:
+    """Parse a corpus record's timestamp; NEVER raise.
+
+    FIX-S01. Accepts ``None``/absent/malformed input and returns ``None``
+    instead of propagating ``TypeError``/``KeyError``/``ValueError``.
+
+    Only the format ``core.results`` writes and reads is accepted
+    (``TIMESTAMP_FORMAT``). ISO-8601 with a ``T`` separator is deliberately
+    NOT accepted: silently widening the accepted grammar here would make this
+    reader disagree with :attr:`core.results.BenchmarkResult.when`, and two
+    readers that order the same corpus differently is worse than one that
+    skips a record.
+    """
+    if not isinstance(value, str):
+        return None
+    try:
+        return datetime.strptime(value, TIMESTAMP_FORMAT)
+    except ValueError:
+        return None
+
+
+def _chronological_series(
+    scores: List[Dict], cpu_model: str
+) -> Tuple[List[Tuple[datetime, float]], int]:
+    """One CPU's ``(timestamp, ops_per_second)`` pairs, oldest first.
+
+    FIX-S01: records whose timestamp cannot be parsed are SKIPPED and counted,
+    never allowed to abort the caller. Returns ``(series, skipped)``.
+    """
+    series: List[Tuple[datetime, float]] = []
+    skipped = 0
+    for s in scores:
+        if s.get("system", {}).get("processor_model") != cpu_model:
+            continue
+        when = parse_run_timestamp(s.get("timestamp"))
+        if when is None:
+            skipped += 1
+            continue
+        series.append((when, s["ops_per_second"]))
+    series.sort(key=lambda pair: pair[0])
+    return series, skipped
 
 
 class AnalyticsEngine:
@@ -228,11 +309,16 @@ class AnalyticsEngine:
         logger.info("Detecting trend for CPU: %s (window=%d)",
                     cpu_model, window_size)
         scores = self._load_scores(schema_version)
-        cpu_data = [(s['timestamp'], s['ops_per_second']) for s in scores
-                    if s.get('system', {}).get('processor_model') == cpu_model]
-
-        cpu_data.sort(
-            key=lambda x: datetime.strptime(x[0], "%Y-%m-%d %H:%M:%S"))
+        # FIX-S01: parsed through the one safe reader. A record with a missing
+        # or malformed timestamp used to raise TypeError/KeyError/ValueError
+        # out of the WHOLE call — and this sits on the production Insights
+        # Export path (generate_summary_report -> get_all_trends -> here), so
+        # one bad record in 4056 lost the entire report.
+        cpu_data, skipped = _chronological_series(scores, cpu_model)
+        if skipped:
+            logger.warning(
+                "Skipped %d record(s) for %s: unparseable timestamp",
+                skipped, cpu_model)
         recent_data = (cpu_data[-window_size:]
                        if len(cpu_data) >= window_size
                        else cpu_data)
@@ -246,17 +332,17 @@ class AnalyticsEngine:
                 'trend_direction': 'insufficient_data',
                 'slope': 0.0,
                 'confidence': 'low',
+                # Additive provenance (FIX-S01): "no trend" and "a trend over
+                # fewer points than the corpus holds" are different claims.
+                'skipped_records': skipped,
                 'message': (
                     f'Not enough data points ({len(recent_data)}) '
                     'for trend analysis'
                 )
             }
 
-        first_ts = datetime.strptime(
-            recent_data[0][0], "%Y-%m-%d %H:%M:%S")
-        x_values = [(
-            datetime.strptime(ts, "%Y-%m-%d %H:%M:%S") - first_ts
-        ).total_seconds() for ts, _ in recent_data]
+        first_ts = recent_data[0][0]
+        x_values = [(when - first_ts).total_seconds() for when, _ in recent_data]
         y_values = [ops for _, ops in recent_data]
 
         n = len(x_values)
@@ -337,6 +423,10 @@ class AnalyticsEngine:
             'r_squared': round(r_squared, 3),
             'confidence': confidence,
             'sample_count': len(recent_data),
+            # Additive provenance (FIX-S01): records dropped for an unparseable
+            # timestamp, so a reader can tell a full-series verdict from one
+            # computed over a corpus that lost points.
+            'skipped_records': skipped,
             'first_sample': recent_data[0][1] if recent_data else None,
             'last_sample': recent_data[-1][1] if recent_data else None,
             'change_percent': round(
@@ -584,15 +674,20 @@ class AnalyticsEngine:
     def get_time_series_data(
         self, cpu_model: str, schema_version: Optional[int] = None
     ) -> List[Tuple[datetime, float]]:
-        """Get time-series data for a CPU model (single score scale, R-18)."""
-        scores = self._load_scores(schema_version)
-        cpu_data = [
-            (datetime.strptime(s['timestamp'], "%Y-%m-%d %H:%M:%S"),
-             s['ops_per_second'])
-            for s in scores
-            if s.get('system', {}).get('processor_model') == cpu_model
-        ]
-        return sorted(cpu_data, key=lambda x: x[0])
+        """Get time-series data for a CPU model (single score scale, R-18).
+
+        FIX-S01: shares :func:`_chronological_series` with ``detect_trend``, so
+        both readers parse timestamps the same way and neither can be taken
+        down by one malformed record. Records with an unparseable timestamp are
+        skipped and logged, not raised.
+        """
+        series, skipped = _chronological_series(
+            self._load_scores(schema_version), cpu_model)
+        if skipped:
+            logger.warning(
+                "get_time_series_data: skipped %d record(s) for %s with an "
+                "unparseable timestamp", skipped, cpu_model)
+        return series
 
     # ==================== UTILITY METHODS ====================
 

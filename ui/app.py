@@ -12,8 +12,9 @@ if TYPE_CHECKING:
     # checkers without changing runtime behaviour.
     from core.config import ConfigManager
 
-import textual
 from textual.app import App
+
+from core.versions import describe_unverified
 
 # Setting-store keys live in ui.settings_keys (neutral module) so screens never
 # import the app module; re-exported here because tests import them from ui.app.
@@ -32,7 +33,6 @@ from ui.settings_keys import (  # noqa: F401  (re-export)
 
 # Import theme system and layout utilities
 from ui.theme import CLASSIC_THEME_VARIABLES, DEFAULT_THEME_NAME, build_themes
-from ui.layout_utils import DataTableLayoutManager
 
 # R-04..R-13 screen consolidation (plan §3.1/§3.2): 14 screens -> 8 screens
 # + 2 modals. Deleted from this registry: run_single_benchmark +
@@ -86,18 +86,28 @@ class WowFactorTUI(App):
         self._register_wowfactor_themes()
         self.theme = self._resolve_theme_name()
         self.navigation = NavigationManager()
-        # Initialize layout manager for optimized column width calculations
-        self.layout_manager = DataTableLayoutManager()
+        # FIX-D30: ``self.layout_manager = DataTableLayoutManager()`` is
+        # DELETED. The class had zero callers — nothing ever read this
+        # attribute — and two hasattr tests were the only thing keeping it
+        # alive. LayoutOptimizer.calculate_column_widths (the LIVE path) is
+        # called directly by ui/screens/scores.py.
 
     def _register_wowfactor_themes(self) -> None:
         """Register the arcade / high-contrast / classic themes (PLAN UX-3)."""
         for theme in build_themes().values():
             self.register_theme(theme)
-        if not textual.__version__.startswith("8."):
+        # FIX-D32 (DEPENDENCY): the old gate was
+        # `textual.__version__.startswith("8.")` — a PREFIX check, so textual
+        # 8.9 passed "verified against 8.x" having never been run. The warning
+        # is now derived from core.versions.VERIFIED_VERSIONS, the exact set
+        # this build was tested against, which the launcher logs from too.
+        drift = describe_unverified()
+        if drift:
             logging.warning(
-                "WowFactor TUI is verified against Textual 8.x (running %s); "
-                "theme rendering may differ.",
-                textual.__version__,
+                "WowFactor TUI is verified against the versions in "
+                "core.versions.VERIFIED_VERSIONS; this install differs: %s. "
+                "Theme rendering may differ.",
+                drift,
             )
 
     def _resolve_theme_name(self) -> str:

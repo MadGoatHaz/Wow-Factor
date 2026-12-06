@@ -26,9 +26,6 @@ This screen makes all three reachable in-app:
 
 from __future__ import annotations
 
-import platform
-import shutil
-
 from textual import on
 from textual.app import ComposeResult
 from textual.containers import Horizontal, VerticalScroll
@@ -37,6 +34,7 @@ from textual.widgets import Button, Footer, RadioButton, RadioSet, Static, Switc
 from core.capabilities import capability_summary
 from core.exporters import EXPORT_DIR
 from core.results import get_index
+from core.system_deps import gamemode_status
 
 from ui.settings_keys import (
     CEREMONY_SETTING_KEY,
@@ -61,19 +59,21 @@ _THEME_ID_BY_NAME = {v: k for k, v in _THEME_RADIO_IDS.items()}
 
 
 def _gamemode_status() -> str:
-    """Honest GameMode availability for the DATA section (R-16).
+    """Honest GameMode availability for the DATA section (R-16, FIX-D07).
 
-    Resolves the ``core/system_deps.check_gamemode`` dependency as a static
-    fact. Deliberately does NOT claim the run path uses it: the dead
+    This is a thin re-export of :func:`core.system_deps.gamemode_status`, the
+    ONE implementation of the fact. Before FIX-D07 the launcher had its own,
+    separately-written answer (an interactive prompt that offered to run
+    ``sudo apt install gamemode``) while this screen said ``"not installed
+    (optional)"`` — two surfaces, two truths. They now read the same function,
+    so they cannot disagree.
+
+    Deliberately does NOT claim the run path uses it: the dead
     ``PowerPlanManager`` import in ``core/benchmark.py`` was removed in R-16
     (C5), and wiring a power plan into measured runs would change benchmark
     behaviour (plan §10).
     """
-    if platform.system() != "Linux":
-        return "n/a (Linux-only)"
-    if shutil.which("gamemoded"):
-        return "available (gamemoded detected)"
-    return "not installed (optional)"
+    return gamemode_status()
 
 
 class SettingsScreen(BaseScreen):

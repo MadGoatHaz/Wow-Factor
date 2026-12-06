@@ -65,7 +65,19 @@ class GotoPageModal(ModalScreen[int | None]):
             yield Static("Enter to jump · Escape to cancel", id="goto-hint")
 
     def on_mount(self) -> None:
-        self.query_one("#goto_input", Input).focus()
+        # FIX-S10: guard the focus, exactly as ConfirmModal.on_mount does.
+        # A programmatically dismissed modal can reach on_mount before its
+        # children are composed, and ``query_one`` then raises NoMatches —
+        # inside a mount handler, i.e. through App._handle_exception, the same
+        # fatal funnel that killed the app on the DuplicateIds crash. Probed at
+        # runtime (work/scratch/launcher_deps/probe_suspects_before.log, S-10):
+        # dismissing before the first refresh produced
+        # "NoMatches: No nodes match '#goto_input' on GotoPageModal()".
+        # Focusing the input must never be able to take the app down.
+        try:
+            self.query_one("#goto_input", Input).focus()
+        except Exception:  # noqa: BLE001 — pre-compose dismissal edge
+            pass
 
     def action_cancel(self) -> None:
         self.dismiss(None)

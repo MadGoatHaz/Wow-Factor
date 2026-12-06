@@ -445,6 +445,31 @@ class BenchmarkScreen(BaseScreen):
                 )
             )
             return
+        except BaseException as exc:  # noqa: BLE001 — FIX-S03
+            # S-03: the old code caught ``Exception`` only, so a BaseException
+            # (KeyboardInterrupt, SystemExit, or anything a C extension raises
+            # outside the Exception hierarchy) escaped the worker WITHOUT
+            # posting. ``_run_active`` is cleared ONLY in the completion
+            # handlers, so the run state stayed set forever: Start stayed
+            # disabled, Stop stayed enabled, and there was no timeout, no
+            # watchdog and no recovery path short of relaunching the app.
+            # Probed (work/scratch/launcher_deps/probe_suspects_before.log,
+            # S-03): no timer/watchdog/recovery member existed anywhere in the
+            # module. Posting a failure here is what makes the state clearable.
+            logging.critical(
+                "Benchmark worker died without posting (BaseException): %s: %s",
+                type(exc).__name__, exc, exc_info=True)
+            self.post_message(
+                BenchmarkCompletion(
+                    {"error": f"{type(exc).__name__}: {exc}",
+                     "message": ("Benchmark worker crashed. No results were "
+                                 "recorded."),
+                     "error_type": type(exc).__name__},
+                    interrupted=False,
+                    failed=True,
+                )
+            )
+            return
 
         interrupted = bool(result.get("interrupted")) if isinstance(result, dict) else False
         self.post_message(BenchmarkCompletion(result, interrupted=interrupted))
@@ -523,6 +548,22 @@ class BenchmarkScreen(BaseScreen):
                 BatchBenchmarkCompletion(
                     all_results, num_batch_runs,
                     interrupted=False, failed=True, detail=detail,
+                )
+            )
+            return
+        except BaseException as exc:  # noqa: BLE001 — FIX-S03
+            # S-03 (batch path): same hole as the single-run worker — a
+            # BaseException escaped without posting, leaving ``_run_active``
+            # set and Start disabled forever. See _single_worker.
+            logging.critical(
+                "Batch benchmark worker died without posting (BaseException) "
+                "during run %d: %s: %s", i, type(exc).__name__, exc,
+                exc_info=True)
+            self.post_message(
+                BatchBenchmarkCompletion(
+                    all_results, num_batch_runs,
+                    interrupted=False, failed=True,
+                    detail=f"{type(exc).__name__}: {exc}",
                 )
             )
             return
