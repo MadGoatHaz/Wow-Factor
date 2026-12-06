@@ -393,10 +393,27 @@ Input {
 
 /* ---- Main menu (the front door; was entirely unstyled) ----
    R-04..R-13: the menu is a VerticalScroll now (banner + 8 actions + rules
-   exceed 32 rows — the pre-revamp menu had the same latent overflow). NOTE:
-   no `align:` here — aligning a scroll container clamps its content to the
-   viewport (virtual_size == size) and breaks scrolling (measured at runtime).
-   Centering comes from .menu-banner's text-align + .menu-grid's max-width.
+   exceed 32 rows — the pre-revamp menu had the same latent overflow), so it
+   must stay scrollable at any terminal size.
+
+   MENU-CENTER (horizontal + vertical centering, runtime-verified in
+   work/scratch/menu_center/):
+   * VERTICAL — `align-vertical: middle` centers the content column when it
+     fits the viewport. The previous note here warned that aligning a scroll
+     container clamps virtual_size to the viewport and breaks scrolling. That
+     warning was re-measured and is only half true: virtual_size equals the
+     viewport ONLY when the content already fits (nothing to scroll, harmless),
+     while an overflowing content keeps virtual_size == content height and
+     scroll_end still reaches the last button. So vertical centering does not
+     break scrolling.
+   * HORIZONTAL — the grid is centered by `.menu-grid-wrap` below, NOT by an
+     align on the scroll. Textual ignores `align-horizontal` for a max-width
+     child that has a full-width sibling, and every other menu row (header,
+     banner, rules, status) is full width — measured in probe_grid_specs.py.
+     The wrapper makes the grid its sole child so it centers on its own.
+     `.menu-banner` keeps text-align:center; #status_strip keeps
+     content-align:center middle.
+
    Textual's Container default is width/height 1fr + overflow hidden, so the
    banner + grid containers inside the scroll get explicit `height: auto` —
    without it the grid collapsed to 11 of its 51 content rows and clipped its
@@ -404,6 +421,18 @@ Input {
 .main-menu-container {
     height: 100%;
     padding: 0 $space-2;
+    align-vertical: middle;
+}
+
+/* MENU-CENTER: full-width centering wrapper for the button grid. The grid is
+   the wrapper's ONLY child, so align-horizontal:center actually centers it
+   (a max-width grid beside full-width siblings would not center — see the
+   note above). height:auto keeps the wrapper from collapsing (Container
+   default 1fr + overflow hidden). */
+.menu-grid-wrap {
+    width: 100%;
+    height: auto;
+    align-horizontal: center;
 }
 
 .menu-grid {

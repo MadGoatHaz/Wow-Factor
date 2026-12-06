@@ -90,31 +90,41 @@ class MainMenuScreen(BaseScreen):
             # at the bottom was reachable only by scrolling — un-hidden, but
             # still not seen. Adjacent to "NO RESULTS YET" it is in the fold.
             yield Static("", id="empty_hint", classes="form-error")
-            with Container(classes="menu-grid neon-panel"):
-                yield Static("RUN", classes="section-title")
-                yield Button("Run Benchmark", id="nav_run", variant="primary",
-                             classes="action-btn")
-                yield Static(SCANLINE_RULE, classes="scanline-rule")
-                yield Static("VIEW", classes="section-title")
-                yield Button("Scores & Rankings", id="nav_scores", variant="primary",
-                             classes="action-btn")
-                yield Button("Compare CPUs", id="nav_compare", variant="primary",
-                             classes="action-btn")
-                yield Button("Insights (Distribution / Trend / Stats)",
-                             id="nav_insights", variant="primary",
-                             classes="action-btn")
-                yield Static(SCANLINE_RULE, classes="scanline-rule")
-                yield Static("DATA", classes="section-title")
-                yield Button("Profiles", id="nav_profiles", variant="primary",
-                             classes="action-btn")
-                yield Button("Settings", id="nav_settings", variant="primary",
-                             classes="action-btn")
-                yield Static(SCANLINE_RULE, classes="scanline-rule")
-                yield Static("SYSTEM", classes="section-title")
-                yield Button("Help", id="nav_help", variant="default",
-                             classes="action-btn")
-                yield Button("Quit", id="nav_quit", variant="default",
-                             classes="action-btn")
+            # MENU-CENTER: the grid is wrapped in a full-width centering
+            # container so the grid is its SOLE child. Textual only honours
+            # ``align-horizontal: center`` on a max-width child when that child
+            # has NO full-width siblings (runtime-measured:
+            # work/scratch/menu_center/probe_grid_specs.py — with a full-width
+            # sibling present the grid pinned to x=3 under any width spec). The
+            # scroll's other children (header / banner / rules / status) are all
+            # full width, so aligning the grid against them directly could never
+            # center it; the wrapper isolates the grid so it centers on its own.
+            with Container(classes="menu-grid-wrap"):
+                with Container(classes="menu-grid neon-panel"):
+                    yield Static("RUN", classes="section-title")
+                    yield Button("Run Benchmark", id="nav_run", variant="primary",
+                                 classes="action-btn")
+                    yield Static(SCANLINE_RULE, classes="scanline-rule")
+                    yield Static("VIEW", classes="section-title")
+                    yield Button("Scores & Rankings", id="nav_scores",
+                                 variant="primary", classes="action-btn")
+                    yield Button("Compare CPUs", id="nav_compare", variant="primary",
+                                 classes="action-btn")
+                    yield Button("Insights (Distribution / Trend / Stats)",
+                                 id="nav_insights", variant="primary",
+                                 classes="action-btn")
+                    yield Static(SCANLINE_RULE, classes="scanline-rule")
+                    yield Static("DATA", classes="section-title")
+                    yield Button("Profiles", id="nav_profiles", variant="primary",
+                                 classes="action-btn")
+                    yield Button("Settings", id="nav_settings", variant="primary",
+                                 classes="action-btn")
+                    yield Static(SCANLINE_RULE, classes="scanline-rule")
+                    yield Static("SYSTEM", classes="section-title")
+                    yield Button("Help", id="nav_help", variant="default",
+                                 classes="action-btn")
+                    yield Button("Quit", id="nav_quit", variant="default",
+                                 classes="action-btn")
         yield Footer()
 
     def on_mount(self) -> None:
