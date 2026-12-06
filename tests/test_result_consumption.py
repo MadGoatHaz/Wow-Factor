@@ -151,7 +151,8 @@ class TestBestScoresRendersNestedValues:
             await search_screen(pilot, screen, "")
             table = screen.query_one("#scores_table", DataTable)
             assert len(table_rows(table)) == 3
-            assert len(table.columns) == 6
+            # R-18: 6 original columns + the per-row Version (score-scale) column.
+            assert len(table.columns) == 7
 
 
 class TestAllScoresRendersNestedValues:

@@ -144,6 +144,12 @@ def make_result(**overrides: Any) -> BenchmarkResult:
         "processor_model",
         "processor_frequency",
         "file_path",
+        # R-17/R-18 additive provenance (the score-scale markers). Passed
+        # through to make_result_dict's ``extra`` merge, so a fixture can be a
+        # v2 (current-scale) record: schema_version=2 + wall/warmup seconds.
+        "schema_version",
+        "wall_time_seconds",
+        "warmup_seconds",
     }
     unknown = set(overrides) - allowed
     if unknown:

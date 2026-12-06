@@ -23,7 +23,15 @@ Fixes landed here:
     accuracy-grade engine analytics no screen consumed — ``detect_outliers``
     (IQR), ``get_thread_efficiency``, ``get_improvement_percentage`` — as a
     real ``DataTable`` (plan §4.5: wire the engine methods into Insights);
-  * R-05: the disk read runs on a threaded worker with an inline skeleton.
+  * R-05: the disk read runs on a threaded worker with an inline skeleton;
+  * R-18 (score-version honesty): NOTHING mixes the v1 (legacy) and v2
+    (current) score scales. The distribution histogram and overall stats are
+    scoped to the current scale (with an explicit exclusion row when the
+    corpus mixes); trend charts draw one color-coded series PER SCALE so a
+    v1->v2 transition reads as a scale change, never a 1x-6x jump; sparklines,
+    the per-CPU stats table, and the reliability table are split per scale
+    (a Scale column / per-version labels); the exported report carries a
+    ``score_scale`` block naming what was excluded.
 
 Data contract: charts read typed ``core.results`` accessors; statistics come
 from ``AnalyticsEngine``'s PUBLIC methods (the old screen poked the private
@@ -47,7 +55,12 @@ from textual_plotext import PlotextPlot
 from core.analytics_engine import AnalyticsEngine
 from core.benchmark import get_score_distribution
 from core.exporters import EXPORT_DIR
-from core.results import BenchmarkResult, group_by_cpu, load_results
+from core.results import (
+    BenchmarkResult,
+    group_by_cpu,
+    load_results,
+    schema_version_label,
+)
 
 from ui.shared import app_gradient_ramp, colorize_text_gradient, WowFactorHeader
 
@@ -61,6 +74,41 @@ SPARKLINE_WINDOW = 20
 
 #: Plain-text trend glyphs (never Rich markup — V19).
 TREND_GLYPHS = {"improving": "▲", "degrading": "▼", "stable": "─"}
+
+#: R-18: per-scale trend-series colors (plotext color names). The current scale
+#: (v2) leads with cyan; legacy v1 is magenta — two visually distinct lines so
+#: a v1->v2 transition reads as a SCALE CHANGE, never a 1x-6x performance jump.
+SCALE_COLORS = {2: "cyan", 1: "magenta"}
+_SCALE_FALLBACK_COLOR = "yellow"
+
+#: R-18: the mixed-corpus warning shown on the screen header strip.
+MIXED_SCALE_NOTE = (
+    "⚠ MIXED SCORE SCALES — this corpus carries BOTH v1 (legacy) and v2 "
+    "(current) results. They are NOT comparable (R-17 denominator fix): "
+    "statistics are scoped to the current scale, trend lines are separated by "
+    "scale, and per-CPU tables are split per scale."
+)
+
+
+def _scale_color(version: int) -> str:
+    """plotext color for a schema version's trend series."""
+    return SCALE_COLORS.get(version, _SCALE_FALLBACK_COLOR)
+
+
+def _display_version(results: List[BenchmarkResult]) -> int | None:
+    """The CURRENT (highest) scale present — scopes single-value aggregates.
+
+    Returns ``None`` for an empty corpus. Aggregates that collapse a scale into
+    one number (overall mean, distribution histogram) are scoped to this so a
+    mixed corpus never yields a mean across two denominators.
+    """
+    versions = {r.schema_version for r in results}
+    return max(versions) if versions else None
+
+
+def _versions_present(results: List[BenchmarkResult]) -> list[int]:
+    """Distinct schema versions, DESC (current scale first)."""
+    return sorted({r.schema_version for r in results}, reverse=True)
 
 
 def convert_timestamp_to_unix(timestamp_str: str) -> float:
@@ -106,6 +154,9 @@ class InsightsScreen(BaseScreen):
                 classes="title compact-header",
             )
             yield Static("SCANNING RESULTS…", id="status_display")
+            # R-18: mixed-scale warning (class-toggled; .version-note is
+            # display:none in styles.tcss until .visible flips it).
+            yield Static("", id="version_note", classes="version-note")
             with TabbedContent(id="insights_tabs"):
                 with TabPane("Distribution", id="tab-distribution"):
                     yield PlotextPlot(id="dist_plot")
@@ -161,6 +212,17 @@ class InsightsScreen(BaseScreen):
         self._loaded = True
         self._results = results
         status = self.query_one("#status_display", Static)
+
+        # R-18: the mixed-scale warning. Shown ONLY when the corpus carries
+        # both v1 and v2; single-scale corpora rely on the per-widget scale
+        # labels (histogram title, Scale columns, trend legend).
+        note = self.query_one("#version_note", Static)
+        if len(_versions_present(results)) > 1:
+            note.update(MIXED_SCALE_NOTE)
+            note.add_class("visible")
+        else:
+            note.remove_class("visible")
+
         if not results:
             status.update("NO RESULTS — run a benchmark first")
             status.display = True
@@ -216,21 +278,30 @@ class InsightsScreen(BaseScreen):
     def _render_distribution(self) -> None:
         plot = self.query_one("#dist_plot", PlotextPlot)
         plot.plt.clear_data()
-        bins, counts = get_score_distribution(
-            [r.to_dict() for r in self._results]
+        # R-18: the histogram is scoped to ONE scale — binning v1 and v2
+        # together would draw a single distribution across two denominators.
+        version = _display_version(self._results)
+        scoped = [
+            r for r in self._results
+            if version is None or r.schema_version == version
+        ]
+        bins, counts = get_score_distribution([r.to_dict() for r in scoped])
+        scale_suffix = (
+            f" — {schema_version_label(version)} scale"
+            if version is not None else ""
         )
         if bins:
             plot.plt.bar(bins, counts)
-            plot.plt.title("Score Distribution")
+            plot.plt.title(f"Score Distribution{scale_suffix}")
             plot.plt.xlabel("Score Range")
             plot.plt.ylabel("Count")
         else:
             plot.plt.title("No Data Available")
         plot.refresh()
 
-        # D17: overall statistics as a REAL table, not ASCII art.
+        # D17: overall statistics as a REAL table, scoped to the same scale.
         engine = AnalyticsEngine()
-        overall = engine.get_overall_statistics()
+        overall = engine.get_overall_statistics(schema_version=version)
         table = self.query_one("#dist_stats_table", DataTable)
         table.clear(columns=True)
         table.add_column("Metric", key="metric")
@@ -238,8 +309,10 @@ class InsightsScreen(BaseScreen):
         if "error" in overall:
             table.add_row("Status", overall["error"])
         else:
-            rows = (
-                ("Total Samples", str(overall.get("total_samples", 0))),
+            rows: list[tuple[str, str]] = [
+                ("Score Scale",
+                 schema_version_label(version) if version is not None else "—"),
+                ("Results On Scale", str(overall.get("total_samples", 0))),
                 ("Mean Ops/Sec", f"{overall.get('overall_mean_ops', 0):,.2f}"),
                 ("Median Ops/Sec", f"{overall.get('overall_median_ops', 0):,.2f}"),
                 ("Std Dev", f"{overall.get('overall_std_dev', 0):,.2f}"),
@@ -247,7 +320,15 @@ class InsightsScreen(BaseScreen):
                               f"{overall.get('overall_max_ops', 0):,.0f}"),
                 ("CPU Models", str(overall.get("cpu_model_count", 0))),
                 ("Platforms", str(overall.get("platform_count", 0))),
-            )
+            ]
+            # R-18: when the corpus mixes scales, say EXPLICITLY what was
+            # excluded — the aggregates above cover one scale only.
+            if len(_versions_present(self._results)) > 1:
+                excluded = len(self._results) - len(scoped)
+                rows.append((
+                    "Excluded (other scale)",
+                    f"{excluded} result(s) — NOT comparable, see warning above",
+                ))
             for label, value in rows:
                 table.add_row(label, value)
         table.display = True
@@ -255,7 +336,12 @@ class InsightsScreen(BaseScreen):
     # -------------------------------------------------------------- TREND
 
     def _render_trends(self) -> None:
-        """Per-CPU line charts; every pane has a real id (V9 class killed)."""
+        """Per-CPU line charts; every pane has a real id (V9 class killed).
+
+        R-18: each chart draws ONE series PER SCHEMA VERSION (color-coded), so
+        a v1->v2 transition appears as two lines at different levels with a
+        legend — never as a sudden 1x-6x "improvement" on a single line.
+        """
         by_cpu: Dict[str, List[BenchmarkResult]] = group_by_cpu(self._results)
         for cpu_model in by_cpu:
             by_cpu[cpu_model].sort(key=lambda r: r.when)
@@ -269,21 +355,36 @@ class InsightsScreen(BaseScreen):
         ]:
             trend_tabs.remove_pane(pane_id)
 
-        # All-CPU combined chart.
+        versions_present = _versions_present(self._results)
+        mixed = len(versions_present) > 1
+
+        # All-CPU combined chart — one color-coded series per scale.
         all_plot = self.query_one("#trend-all-plot", PlotextPlot)
         all_plot.plt.clear_data()
-        points = sorted(
-            (
-                (convert_timestamp_to_unix(r.timestamp), r.ops_per_second)
-                for cpu_results in by_cpu.values()
-                for r in cpu_results
-            ),
-            key=lambda pair: pair[0],
-        )
-        if points:
+        for version in versions_present:
+            points = sorted(
+                (
+                    (convert_timestamp_to_unix(r.timestamp), r.ops_per_second)
+                    for r in self._results
+                    if r.schema_version == version
+                ),
+                key=lambda pair: pair[0],
+            )
+            if not points:
+                continue
             xs, ys = zip(*points)
-            all_plot.plt.plot(list(xs), list(ys), color="cyan", marker="dot")
-            all_plot.plt.title("All Benchmark Runs Over Time")
+            all_plot.plt.plot(
+                list(xs), list(ys), color=_scale_color(version), marker="dot"
+            )
+        if versions_present:
+            title = "All Benchmark Runs Over Time"
+            if mixed:
+                legend = " · ".join(
+                    f"{_scale_color(v)}={schema_version_label(v)}"
+                    for v in versions_present
+                )
+                title += f" — {legend} (scales differ)"
+            all_plot.plt.title(title)
             all_plot.plt.xlabel("Timestamp")
             all_plot.plt.ylabel("Score (Ops/Second)")
             all_plot.plt.grid(True)
@@ -299,10 +400,21 @@ class InsightsScreen(BaseScreen):
             plot_id = f"trend-plot-{_safe_css_id(cpu_model)}"
             plot = PlotextPlot(id=plot_id)
             plot.plt.clear_data()
-            xs = [convert_timestamp_to_unix(r.timestamp) for r in cpu_results]
-            ys = [r.ops_per_second for r in cpu_results]
-            plot.plt.plot(xs, ys, color="magenta", marker="dot")
-            plot.plt.title(f"{cpu_model[:40]} — Score Over Time")
+            cpu_versions = _versions_present(cpu_results)
+            for version in cpu_versions:
+                version_results = [
+                    r for r in cpu_results if r.schema_version == version
+                ]
+                xs = [convert_timestamp_to_unix(r.timestamp)
+                      for r in version_results]
+                ys = [r.ops_per_second for r in version_results]
+                plot.plt.plot(
+                    xs, ys, color=_scale_color(version), marker="dot"
+                )
+            title = f"{cpu_model[:40]} — Score Over Time"
+            if len(cpu_versions) > 1:
+                title += " (per scale)"
+            plot.plt.title(title)
             plot.plt.xlabel("Timestamp")
             plot.plt.ylabel("Score (Ops/Second)")
             trend_tabs.add_pane(TabPane(cpu_model[:50], plot, id=pane_id))
@@ -311,13 +423,19 @@ class InsightsScreen(BaseScreen):
     # --------------------------------------------------------------- STATS
 
     def _render_stats(self) -> None:
-        """Per-CPU stats table (real DataTable) + most-recent sparklines."""
+        """Per-CPU stats table (real DataTable) + most-recent sparklines.
+
+        R-18: every row is scoped to ONE schema scale (a Scale column names
+        it); a CPU's v1 and v2 runs never share a mean/median/std-dev, and no
+        sparkline or improvement arrow spans the scale discontinuity.
+        """
         engine = AnalyticsEngine()
-        cpu_stats = engine.get_stats_per_cpu_model()
+        versions_present = _versions_present(self._results)
 
         table = self.query_one("#cpu_stats_table", DataTable)
         table.clear(columns=True)
         table.add_column("CPU Model", key="cpu")
+        table.add_column("Scale", key="scale")
         table.add_column("Samples", key="samples")
         table.add_column("Mean", key="mean")
         table.add_column("Median", key="median")
@@ -325,40 +443,52 @@ class InsightsScreen(BaseScreen):
         table.add_column("Min", key="min")
         table.add_column("Max", key="max")
         table.add_column("Duration Mean", key="duration")
-        for cpu_model, stats in cpu_stats.items():
-            ops = stats.get("ops_per_second", {})
-            durations = stats.get("duration_seconds", {})
-            table.add_row(
-                cpu_model,
-                str(stats.get("sample_count", 0)),
-                f"{ops.get('mean', 0):,.1f}",
-                f"{ops.get('median', 0):,.1f}",
-                f"{ops.get('std_dev', 0):,.1f}",
-                f"{ops.get('min', 0):,.0f}",
-                f"{ops.get('max', 0):,.0f}",
-                f"{durations.get('mean', 0):.2f}s",
-            )
+        for version in versions_present:
+            cpu_stats = engine.get_stats_per_cpu_model(schema_version=version)
+            for cpu_model, stats in cpu_stats.items():
+                ops = stats.get("ops_per_second", {})
+                durations = stats.get("duration_seconds", {})
+                table.add_row(
+                    cpu_model,
+                    schema_version_label(version),
+                    str(stats.get("sample_count", 0)),
+                    f"{ops.get('mean', 0):,.1f}",
+                    f"{ops.get('median', 0):,.1f}",
+                    f"{ops.get('std_dev', 0):,.1f}",
+                    f"{ops.get('min', 0):,.0f}",
+                    f"{ops.get('max', 0):,.0f}",
+                    f"{durations.get('mean', 0):.2f}s",
+                )
         table.display = True
 
-        # Sparklines: MOST RECENT samples (A-06), plain-text glyphs (V19 class).
+        # Sparklines: MOST RECENT samples PER SCALE (A-06 + R-18) — a v1->v2
+        # transition must never read as one sparkline's "improving" arrow.
         by_cpu_chrono: Dict[str, List[BenchmarkResult]] = group_by_cpu(self._results)
         spark_lines: List[str] = []
         for cpu_model, cpu_results in by_cpu_chrono.items():
             cpu_results.sort(key=lambda r: r.when)
-            recent = [r.ops_per_second for r in cpu_results[-SPARKLINE_WINDOW:]]
-            if len(recent) < 2:
-                continue
-            trend_info = engine.detect_trends(recent)
-            sparkline = engine.get_trend_visualization(recent)
-            direction = trend_info.get("trend", "stable")
-            glyph = TREND_GLYPHS.get(direction, "─")
-            spark_lines.append(
-                f"{cpu_model}\n"
-                f"  {sparkline}\n"
-                f"  {glyph} {direction.upper()} "
-                f"({trend_info.get('change_rate', 0.0):+.1f}% change, "
-                f"last {len(recent)} runs)"
-            )
+            per_version: Dict[int, List[BenchmarkResult]] = {}
+            for r in cpu_results:
+                per_version.setdefault(r.schema_version, []).append(r)
+            for version in sorted(per_version, reverse=True):
+                label = schema_version_label(version)
+                recent = [
+                    r.ops_per_second
+                    for r in per_version[version][-SPARKLINE_WINDOW:]
+                ]
+                if len(recent) < 2:
+                    continue
+                trend_info = engine.detect_trends(recent)
+                sparkline = engine.get_trend_visualization(recent)
+                direction = trend_info.get("trend", "stable")
+                glyph = TREND_GLYPHS.get(direction, "─")
+                spark_lines.append(
+                    f"{cpu_model} — {label}\n"
+                    f"  {sparkline}\n"
+                    f"  {glyph} {direction.upper()} "
+                    f"({trend_info.get('change_rate', 0.0):+.1f}% change, "
+                    f"last {len(recent)} {label} runs)"
+                )
         spark_widget = self.query_one("#trend_sparklines", Static)
         spark_widget.update(
             "\n".join(spark_lines) if spark_lines
@@ -367,66 +497,82 @@ class InsightsScreen(BaseScreen):
 
         # R-16 (audit "computed but never shown"): surface the accuracy-grade
         # engine analytics that no screen consumed — outlier detection (IQR),
-        # thread-scaling efficiency, first→last improvement per CPU. All three
-        # read the nested typed dicts (BenchmarkResult.to_dict); probe P4
+        # thread-scaling efficiency, and first→last improvement per CPU. All
+        # three read the nested typed dicts (BenchmarkResult.to_dict); probe P4
         # (work/scratch/probe_r15_r16_api.log) verified the engine's input
         # contract before use. Plain-text glyphs only — never Rich markup (V19).
+        # R-18: every row is split PER SCALE (Scale column) — cross-scale
+        # outliers, speedups, and improvement arrows are meaningless.
         reliability = self.query_one("#reliability_table", DataTable)
         reliability.clear(columns=True)
         reliability.add_column("Check", key="check")
         reliability.add_column("Subject", key="subject")
+        reliability.add_column("Scale", key="scale")
         reliability.add_column("Result", key="result")
 
-        # Outlier runs per CPU (engine.detect_outliers — needs ≥4 samples).
+        # Outlier runs per (CPU, SCALE) (engine.detect_outliers — needs ≥4).
         # CPUs below the sample floor get an explanatory row, never silence
         # (§7.2: the table must not imply "no outliers" when it couldn't look).
         for cpu_model, cpu_results in sorted(by_cpu_chrono.items()):
-            cpu_raw = [r.to_dict() for r in cpu_results]
-            if len(cpu_raw) < 4:
+            per_version: Dict[int, List[BenchmarkResult]] = {}
+            for r in cpu_results:
+                per_version.setdefault(r.schema_version, []).append(r)
+            for version in sorted(per_version, reverse=True):
+                label = schema_version_label(version)
+                cpu_raw = [r.to_dict() for r in per_version[version]]
+                if len(cpu_raw) < 4:
+                    reliability.add_row(
+                        "Outliers (IQR)", cpu_model, label,
+                        f"needs ≥4 runs (has {len(cpu_raw)})",
+                    )
+                    continue
+                flagged = engine.detect_outliers(cpu_raw)
+                if flagged:
+                    runs = ", ".join(f"#{i + 1}" for i in flagged)
+                    reliability.add_row(
+                        "Outliers (IQR)", cpu_model, label,
+                        f"⚠ {len(flagged)} of {len(cpu_raw)} runs flagged ({runs})",
+                    )
+                else:
+                    reliability.add_row(
+                        "Outliers (IQR)", cpu_model, label,
+                        f"✔ none in {len(cpu_raw)} runs",
+                    )
+
+        # Thread scaling PER SCALE (engine.get_thread_efficiency) — a v1
+        # single-thread avg vs a v2 multi-thread avg is not a speedup.
+        for version in versions_present:
+            label = schema_version_label(version)
+            efficiency = engine.get_thread_efficiency(
+                [r.to_dict() for r in self._results
+                 if r.schema_version == version]
+            )
+            for threads in sorted(efficiency):
+                info = efficiency[threads]
                 reliability.add_row(
-                    "Outliers (IQR)", cpu_model,
-                    f"needs ≥4 runs (has {len(cpu_raw)})",
-                )
-                continue
-            flagged = engine.detect_outliers(cpu_raw)
-            if flagged:
-                runs = ", ".join(f"#{i + 1}" for i in flagged)
-                reliability.add_row(
-                    "Outliers (IQR)", cpu_model,
-                    f"⚠ {len(flagged)} of {len(cpu_raw)} runs flagged ({runs})",
-                )
-            else:
-                reliability.add_row(
-                    "Outliers (IQR)", cpu_model,
-                    f"✔ none in {len(cpu_raw)} runs",
+                    "Thread scaling", f"{threads} thread(s)", label,
+                    f"{info['efficiency_pct']:.1f}% efficiency · "
+                    f"{info['speedup']:.2f}x speedup · "
+                    f"avg {info['avg_ops']:,.0f} ops/sec",
                 )
 
-        # Thread scaling (engine.get_thread_efficiency).
-        efficiency = engine.get_thread_efficiency(
-            [r.to_dict() for r in self._results]
-        )
-        for threads in sorted(efficiency):
-            info = efficiency[threads]
-            reliability.add_row(
-                "Thread scaling", f"{threads} thread(s)",
-                f"{info['efficiency_pct']:.1f}% efficiency · "
-                f"{info['speedup']:.2f}x speedup · "
-                f"avg {info['avg_ops']:,.0f} ops/sec",
+        # First→last improvement PER SCALE (engine.get_improvement_percentage).
+        for version in versions_present:
+            label = schema_version_label(version)
+            improvements = engine.get_improvement_percentage(
+                [r.to_dict() for r in self._results
+                 if r.schema_version == version]
             )
-
-        # First→last improvement per CPU (engine.get_improvement_percentage).
-        improvements = engine.get_improvement_percentage(
-            [r.to_dict() for r in self._results]
-        )
-        for cpu_model, pct in sorted(improvements.items()):
-            glyph = "▲" if pct > 0 else ("▼" if pct < 0 else "─")
-            reliability.add_row(
-                "Improvement (first→last)", cpu_model, f"{glyph} {pct:+.1f}%",
-            )
+            for cpu_model, pct in sorted(improvements.items()):
+                glyph = "▲" if pct > 0 else ("▼" if pct < 0 else "─")
+                reliability.add_row(
+                    "Improvement (first→last)", cpu_model, label,
+                    f"{glyph} {pct:+.1f}%",
+                )
 
         if reliability.row_count == 0:
             reliability.add_row(
-                "—", "—",
+                "—", "—", "—",
                 "Not enough data — outlier analysis needs ≥4 runs per CPU",
             )
         reliability.display = True
@@ -462,7 +608,12 @@ class InsightsScreen(BaseScreen):
 
         try:
             engine = AnalyticsEngine()
-            report = engine.generate_summary_report()
+            # R-18: the exported report is scoped to the CURRENT scale and
+            # carries a score_scale block naming what was excluded — it can
+            # never present mixed-scale aggregates without saying so.
+            report = engine.generate_summary_report(
+                schema_version=_display_version(self._results)
+            )
             stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
             # CALL-time read of the module attribute (a module-level
             # ``from ... import EXPORT_DIR`` would freeze the import-time

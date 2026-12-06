@@ -11,6 +11,7 @@ from collections import defaultdict
 import statistics
 
 from core.benchmark import _get_all_valid_scores, BENCHMARK_DIR
+from core.results import schema_version_label, schema_version_of
 
 logger = logging.getLogger(__name__)
 
@@ -18,28 +19,60 @@ logger = logging.getLogger(__name__)
 class AnalyticsEngine:
     """
     Advanced analytics engine for processing and analyzing benchmark results.
+
+    R-18 (score-version honesty): every disk-loading method accepts an optional
+    ``schema_version`` filter. v1 and v2 ``ops_per_second`` values are NOT on
+    one scale (R-17 / MATH-01: a v2 score is ``(warmup + measured) / measured``
+    times a v1 score of the same run), so any statistic, comparison, or trend
+    that would mix the two scales MUST be scoped to a single version. The
+    filter changes WHICH records feed the unchanged math — it never changes
+    the math itself. ``None`` (the default) preserves the historical
+    all-versions behavior for existing callers and tests.
     """
 
     def __init__(self) -> None:
         """Initialize the analytics engine."""
         self._scores_cache: Optional[List[Dict]] = None
 
-    def _load_scores(self) -> List[Dict]:
-        """Load all valid benchmark scores from disk."""
+    def _load_scores(
+        self, schema_version: Optional[int] = None
+    ) -> List[Dict]:
+        """Load all valid benchmark scores from disk.
+
+        ``schema_version`` scopes the load to one score scale (R-18): records
+        are filtered through :func:`core.results.schema_version_of` (the
+        documented inference rule — no ``schema_version`` key means v1).
+        ``None`` loads everything, exactly as before.
+        """
         if self._scores_cache is None:
             self._scores_cache = _get_all_valid_scores()
-        return self._scores_cache
+        if schema_version is None:
+            return self._scores_cache
+        return [
+            s for s in self._scores_cache
+            if schema_version_of(s) == schema_version
+        ]
+
+    @staticmethod
+    def _scale_suffix(schema_version: Optional[int]) -> str:
+        """Suffix for 'no data' errors so they name the scale that was scoped."""
+        if schema_version is None:
+            return ""
+        return f" on the {schema_version_label(schema_version)} scale"
 
     # ==================== STATISTICAL SUMMARIES ====================
 
-    def get_stats_for_cpu(self, cpu_model: str) -> Dict[str, Any]:
+    def get_stats_for_cpu(
+        self, cpu_model: str, schema_version: Optional[int] = None
+    ) -> Dict[str, Any]:
         """Calculate comprehensive statistics for a specific CPU model."""
-        scores = self._load_scores()
+        scores = self._load_scores(schema_version)
         cpu_scores = [s['ops_per_second'] for s in scores
                       if s.get('system', {}).get('processor_model') == cpu_model]
 
         if not cpu_scores:
-            return {'error': f'No data found for CPU: {cpu_model}'}
+            return {'error': f'No data found for CPU: {cpu_model}'
+                             + self._scale_suffix(schema_version)}
 
         mean_val = statistics.mean(cpu_scores)
         median_val = statistics.median(cpu_scores)
@@ -63,24 +96,30 @@ class AnalyticsEngine:
             'scores': cpu_scores
         }
 
-    def get_all_cpu_stats(self) -> Dict[str, Dict]:
+    def get_all_cpu_stats(
+        self, schema_version: Optional[int] = None
+    ) -> Dict[str, Dict]:
         """Get statistics for all CPU models found in the dataset."""
-        scores = self._load_scores()
+        scores = self._load_scores(schema_version)
         cpu_models = set(
             s.get('system', {}).get('processor_model')
             for s in scores
             if 'system' in s and 'processor_model' in s['system']
         )
-        return {model: self.get_stats_for_cpu(model) for model in cpu_models}
+        return {model: self.get_stats_for_cpu(model, schema_version)
+                for model in cpu_models}
 
-    def get_platform_summary(self, platform: str) -> Dict[str, Any]:
+    def get_platform_summary(
+        self, platform: str, schema_version: Optional[int] = None
+    ) -> Dict[str, Any]:
         """Get aggregated statistics for a specific platform."""
-        scores = self._load_scores()
+        scores = self._load_scores(schema_version)
         platform_scores = [s for s in scores
                            if s.get('system', {}).get('platform') == platform]
 
         if not platform_scores:
-            return {'error': f'No data found for platform: {platform}'}
+            return {'error': f'No data found for platform: {platform}'
+                             + self._scale_suffix(schema_version)}
 
         all_ops = [s['ops_per_second'] for s in platform_scores]
         cpu_models_on_platform = set(
@@ -103,13 +142,20 @@ class AnalyticsEngine:
 
     # ==================== TREND DETECTION ====================
 
-    def detect_trend(self, cpu_model: str, window_size: int = 5) -> Dict[str, Any]:
+    def detect_trend(
+        self, cpu_model: str, window_size: int = 5,
+        schema_version: Optional[int] = None
+    ) -> Dict[str, Any]:
         """
         Detect performance trends for a CPU model over time using linear regression.
+
+        R-18: ``schema_version`` scopes the series to one score scale — a
+        v1→v2 transition would otherwise read as a sudden 1x-6x "improvement"
+        that is purely the denominator fix (MATH-01), not hardware.
         """
         logger.info("Detecting trend for CPU: %s (window=%d)",
                     cpu_model, window_size)
-        scores = self._load_scores()
+        scores = self._load_scores(schema_version)
         cpu_data = [(s['timestamp'], s['ops_per_second']) for s in scores
                     if s.get('system', {}).get('processor_model') == cpu_model]
 
@@ -195,23 +241,34 @@ class AnalyticsEngine:
             )
         }
 
-    def get_all_trends(self, window_size: int = 5) -> Dict[str, Dict]:
+    def get_all_trends(
+        self, window_size: int = 5, schema_version: Optional[int] = None
+    ) -> Dict[str, Dict]:
         """Get trend analysis for all CPU models."""
-        scores = self._load_scores()
+        scores = self._load_scores(schema_version)
         cpu_models = set(
             s.get('system', {}).get('processor_model')
             for s in scores
             if 'system' in s and 'processor_model' in s['system']
         )
-        return {model: self.detect_trend(model, window_size)
+        return {model: self.detect_trend(model, window_size, schema_version)
                 for model in cpu_models}
 
     # ==================== COMPARATIVE ANALYSIS ====================
 
-    def compare_cpu_profiles(self, cpu1: str, cpu2: str) -> Dict[str, Any]:
-        """Perform detailed comparative analysis between two CPU models."""
+    def compare_cpu_profiles(
+        self, cpu1: str, cpu2: str, schema_version: Optional[int] = None
+    ) -> Dict[str, Any]:
+        """Perform detailed comparative analysis between two CPU models.
+
+        R-18: ``schema_version`` scopes BOTH CPUs to one score scale before
+        any mean/t-statistic is computed. Comparing a v1 CPU against a v2 CPU
+        on mixed data would manufacture a 1x-6x "winner" purely from the
+        denominator fix, so the UI always passes the scale it is displaying
+        and the engine refuses (error) when a CPU has no data on that scale.
+        """
         logger.info("Comparing CPU profiles: %s vs %s", cpu1, cpu2)
-        scores = self._load_scores()
+        scores = self._load_scores(schema_version)
 
         cpu1_data = [s for s in scores
                      if s.get('system', {}).get('processor_model') == cpu1]
@@ -219,9 +276,11 @@ class AnalyticsEngine:
                      if s.get('system', {}).get('processor_model') == cpu2]
 
         if not cpu1_data:
-            return {'error': f'No data found for CPU: {cpu1}'}
+            return {'error': f'No data found for CPU: {cpu1}'
+                             + self._scale_suffix(schema_version)}
         if not cpu2_data:
-            return {'error': f'No data found for CPU: {cpu2}'}
+            return {'error': f'No data found for CPU: {cpu2}'
+                             + self._scale_suffix(schema_version)}
 
         ops1 = [s['ops_per_second'] for s in cpu1_data]
         ops2 = [s['ops_per_second'] for s in cpu2_data]
@@ -323,9 +382,12 @@ class AnalyticsEngine:
             't_statistic': round(t_stat, 3) if se_diff > 0 else 0
         }
 
-    def compare_platforms(self, platform1: str, platform2: str) -> Dict[str, Any]:
+    def compare_platforms(
+        self, platform1: str, platform2: str,
+        schema_version: Optional[int] = None
+    ) -> Dict[str, Any]:
         """Compare overall performance between two platforms."""
-        scores = self._load_scores()
+        scores = self._load_scores(schema_version)
 
         plat1_data = [s for s in scores
                       if s.get('system', {}).get('platform') == platform1]
@@ -333,9 +395,11 @@ class AnalyticsEngine:
                       if s.get('system', {}).get('platform') == platform2]
 
         if not plat1_data:
-            return {'error': f'No data found for platform: {platform1}'}
+            return {'error': f'No data found for platform: {platform1}'
+                             + self._scale_suffix(schema_version)}
         if not plat2_data:
-            return {'error': f'No data found for platform: {platform2}'}
+            return {'error': f'No data found for platform: {platform2}'
+                             + self._scale_suffix(schema_version)}
 
         ops1 = [s['ops_per_second'] for s in plat1_data]
         ops2 = [s['ops_per_second'] for s in plat2_data]
@@ -398,9 +462,11 @@ class AnalyticsEngine:
                     pass
         return filtered
 
-    def get_time_series_data(self, cpu_model: str) -> List[Tuple[datetime, float]]:
-        """Get time-series data for a CPU model."""
-        scores = self._load_scores()
+    def get_time_series_data(
+        self, cpu_model: str, schema_version: Optional[int] = None
+    ) -> List[Tuple[datetime, float]]:
+        """Get time-series data for a CPU model (single score scale, R-18)."""
+        scores = self._load_scores(schema_version)
         cpu_data = [
             (datetime.strptime(s['timestamp'], "%Y-%m-%d %H:%M:%S"),
              s['ops_per_second'])
@@ -429,11 +495,20 @@ class AnalyticsEngine:
             if 'system' in s and 'platform' in s['system']
         ))
 
-    def get_overall_statistics(self) -> Dict[str, Any]:
-        """Get comprehensive statistics across all benchmark data."""
-        scores = self._load_scores()
+    def get_overall_statistics(
+        self, schema_version: Optional[int] = None
+    ) -> Dict[str, Any]:
+        """Get comprehensive statistics across all benchmark data.
+
+        R-18: ``schema_version`` scopes the aggregate to one score scale —
+        a mean/median over mixed v1+v2 records is meaningless (the scales
+        differ by the warmup-dilution factor), so the UI passes the scale it
+        is displaying.
+        """
+        scores = self._load_scores(schema_version)
         if not scores:
-            return {'error': 'No benchmark data available'}
+            return {'error': 'No benchmark data available'
+                             + self._scale_suffix(schema_version)}
 
         all_ops = [s['ops_per_second'] for s in scores]
         cpu_models = set(
@@ -465,30 +540,62 @@ class AnalyticsEngine:
 
     # ==================== REPORT GENERATION ====================
 
-    def generate_summary_report(self) -> Dict[str, Any]:
-        """Generate a comprehensive analytics summary report."""
-        return {
+    def generate_summary_report(
+        self, schema_version: Optional[int] = None
+    ) -> Dict[str, Any]:
+        """Generate a comprehensive analytics summary report.
+
+        R-18: ``schema_version`` scopes EVERY section to one score scale and
+        records the scope in a ``score_scale`` block, so an exported report can
+        never present mixed-scale aggregates without saying so. ``None``
+        preserves the historical unscoped report shape.
+        """
+        report: Dict[str, Any] = {
             'generated_at': datetime.now().isoformat(),
-            'overall_statistics': self.get_overall_statistics(),
+            'overall_statistics': self.get_overall_statistics(schema_version),
             'cpu_model_stats': {
-                k: v for k, v in self.get_all_cpu_stats().items()
+                k: v for k, v in self.get_all_cpu_stats(schema_version).items()
                 if 'error' not in v
             },
             'platform_summaries': {
-                p: self.get_platform_summary(p)
+                p: self.get_platform_summary(p, schema_version)
                 for p in self.get_unique_platforms()
-                if 'error' not in self.get_platform_summary(p)
+                if 'error' not in self.get_platform_summary(p, schema_version)
             },
             'trends': {
-                k: v for k, v in self.get_all_trends().items()
+                k: v for k, v in self.get_all_trends(
+                    schema_version=schema_version).items()
                 if v.get('trend_direction') != 'insufficient_data'
             },
             'comparisons': {}
         }
+        if schema_version is not None:
+            all_scores = self._load_scores()
+            excluded = sum(
+                1 for s in all_scores if schema_version_of(s) != schema_version
+            )
+            report['score_scale'] = {
+                'version': schema_version,
+                'label': schema_version_label(schema_version),
+                'excluded_results': excluded,
+                'note': (
+                    f"This report covers the {schema_version_label(schema_version)} "
+                    f"score scale only. {excluded} result(s) on other schema "
+                    "versions were EXCLUDED: v1 and v2 ops/sec use different "
+                    "denominators (R-17/MATH-01) and are NOT comparable."
+                ),
+            }
+        return report
 
-    def get_stats_per_cpu_model(self) -> Dict[str, Dict]:
-        """Get comprehensive statistics per CPU model including durations."""
-        scores = self._load_scores()
+    def get_stats_per_cpu_model(
+        self, schema_version: Optional[int] = None
+    ) -> Dict[str, Dict]:
+        """Get comprehensive statistics per CPU model including durations.
+
+        R-18: ``schema_version`` scopes every CPU's stats to one score scale,
+        so a CPU's v1 and v2 runs never share a mean/median/std-dev row.
+        """
+        scores = self._load_scores(schema_version)
         cpu_models = set(
             s.get('system', {}).get('processor_model')
             for s in scores

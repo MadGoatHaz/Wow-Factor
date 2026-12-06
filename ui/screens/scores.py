@@ -22,7 +22,12 @@ Fixes landed here:
   * V3/V4 — medal rendering via glyph markup, ``clear(columns=True)`` before
     every repopulate (V8);
   * R-05 — disk reads run on a threaded worker with an inline skeleton; the
-    racy ``LoadingOverlay`` push/pop is gone.
+    racy ``LoadingOverlay`` push/pop is gone;
+  * R-18 (score-version honesty) — every row carries a Version (score-scale)
+    column; BEST-PER-CPU ranks WITHIN each schema-version block (``best_per_cpu``
+    is version-aware, medals restart per block) so a v1 (legacy, warmup-diluted)
+    run is never presented as outranking — or being outranked by — a v2 (current)
+    run; a mixed corpus shows an explicit "scales are NOT comparable" warning.
 """
 
 from __future__ import annotations
@@ -52,6 +57,7 @@ from core.results import (
     filter_results,
     get_index,
     load_results,
+    schema_version_label,
 )
 
 from ui.layout_utils import LayoutOptimizer
@@ -70,6 +76,28 @@ PAGE_SIZE = 50
 
 #: Search debounce window in seconds (plan §4.3; verified coalescing).
 SEARCH_DEBOUNCE_SECONDS = 0.25
+
+#: R-18: the mixed-scale warning shown whenever a corpus carries BOTH schema
+#: versions. v1 (legacy) and v2 (current) ``ops_per_second`` values are NOT on
+#: one scale — a v2 score is ``(warmup + measured) / measured`` times a v1 score
+#: of the same run (R-17 / MATH-01) — so placing them in one ranking would
+#: present the denominator fix as a 1x-6x hardware "improvement".
+MIXED_SCALE_WARNING = (
+    "⚠ MIXED SCORE SCALES — this corpus carries BOTH v1 (legacy) and v2 "
+    "(current) results. They are NOT comparable: v2 uses the corrected "
+    "measured-phase denominator (R-17), so identical hardware scores 1.08x-6x "
+    "higher on v2. Rankings, medals, and trends are computed PER SCALE."
+)
+
+
+def _scale_counts(results: list[BenchmarkResult]) -> dict[int, int]:
+    """How many results each schema version carries (R-18 note helper)."""
+    counts: dict[int, int] = {}
+    for result in results:
+        counts[result.schema_version] = (
+            counts.get(result.schema_version, 0) + 1
+        )
+    return counts
 
 
 class ScoresScreen(BaseScreen):
@@ -132,6 +160,10 @@ class ScoresScreen(BaseScreen):
                     yield Button("Last", id="last_page", variant="default")
             yield Static("SCANNING RESULTS…", id="status_display")
             yield Static("", id="data_note", classes="form-error")
+            # R-18: score-scale warning — visible only when the corpus mixes
+            # schema versions (class-toggled; .version-note is display:none in
+            # styles.tcss until .visible flips it).
+            yield Static("", id="version_note", classes="version-note")
             yield DataTable(id="scores_table", classes="result-table", zebra_stripes=True)
             with Horizontal(classes="action-buttons"):
                 yield Button(
@@ -181,6 +213,27 @@ class ScoresScreen(BaseScreen):
             note.add_class("visible")
         else:
             note.display = False
+
+        # R-18: score-scale indicator. A mixed v1/v2 corpus gets the explicit
+        # warning; a single-scale corpus gets a one-line legend so the Version
+        # column is never mysterious. Class-toggled (never .display — the R-14
+        # lesson: inline display fights the stylesheet's .visible rule).
+        version_note = self.query_one("#version_note", Static)
+        scale_counts = _scale_counts(results)
+        if len(scale_counts) > 1:
+            version_note.update(MIXED_SCALE_WARNING)
+            version_note.add_class("visible")
+        elif scale_counts:
+            version, count = next(iter(scale_counts.items()))
+            version_note.update(
+                f"SCORE SCALE: all {count} result(s) are "
+                f"{schema_version_label(version)}. v1 = legacy warmup-diluted "
+                "scores (pre-R-17) · v2 = current corrected scores. The scales "
+                "are NOT comparable across versions."
+            )
+            version_note.add_class("visible")
+        else:
+            version_note.remove_class("visible")
 
         if not results:
             # Empty state (plan §4.3): real content + a way forward.
@@ -268,6 +321,7 @@ class ScoresScreen(BaseScreen):
         # V8: default clear() keeps columns -> DuplicateKey on re-add.
         table.clear(columns=True)
         table.add_column("Rank", key="rank")
+        table.add_column("Version", key="version")  # R-18 per-row scale label
         table.add_column("CPU Model", key="processor_model")
         table.add_column("Platform", key="platform")
         table.add_column("Threads", key="num_threads")
@@ -275,29 +329,63 @@ class ScoresScreen(BaseScreen):
         table.add_column("Timestamp", key="timestamp")
 
         if self._mode == "best":
-            page_data = self._filtered
+            # R-18: medals rank WITHIN each schema-version block. best_per_cpu
+            # returns version-major rows (current scale first), so the v2 block
+            # leads and the v1 block's 1ST is a separate, never-comparable
+            # leaderboard — a v1 row can never inherit a cross-scale position.
+            ranked = self._version_block_ranks(self._filtered)
             start_rank = 1
         else:
             start_idx = (self.current_page - 1) * PAGE_SIZE
             end_idx = min(start_idx + PAGE_SIZE, len(self._filtered))
-            page_data = self._filtered[start_idx:end_idx]
+            ranked = [
+                (start_idx + offset + 1, result)
+                for offset, result in enumerate(
+                    self._filtered[start_idx:end_idx]
+                )
+            ]
             start_rank = start_idx + 1
 
-        for rank, result in enumerate(page_data, start=start_rank):
+        for rank, result in ranked:
             table.add_row(*self._row_cells(rank, result))
 
+        page_data = [result for _rank, result in ranked]
         self._optimize_table_columns(table, page_data, start_rank=start_rank)
         self._update_pagination_info()
+
+    @staticmethod
+    def _version_block_ranks(
+        data: list[BenchmarkResult],
+    ) -> list[tuple[int, BenchmarkResult]]:
+        """``(rank-within-its-version-block, result)`` for version-major rows.
+
+        R-18: ranks restart at 1 for every schema-version block, so no v1 row
+        is presented as outranking (or being outranked by) a v2 row.
+        """
+        ranked: list[tuple[int, BenchmarkResult]] = []
+        last_version: int | None = None
+        rank_in_block = 0
+        for result in data:
+            if result.schema_version != last_version:
+                last_version = result.schema_version
+                rank_in_block = 1
+            else:
+                rank_in_block += 1
+            ranked.append((rank_in_block, result))
+        return ranked
 
     def _row_cells(self, rank: int, result: BenchmarkResult) -> list[str]:
         rank_label = str(rank)
         if self._mode == "best" and rank in RANK_LABELS:
             # Glyph + ordinal text stay primary; the color-rank token is the
             # redundant channel (plan §2.6), resolved from the ACTIVE theme.
+            # R-18: `rank` is the rank WITHIN the row's own version block, so
+            # the medal never implies a cross-scale position.
             rank_hex = theme_token(self.app, f"color-rank-{rank}")
             rank_label = f"[{rank_hex}]{RANK_LABELS[rank]}[/{rank_hex}]"
         return [
             rank_label,
+            f"v{result.schema_version}",  # R-18: per-row scale indicator
             result.cpu_model or "Unknown",
             result.platform or "Unknown",
             str(result.num_threads),
@@ -309,7 +397,13 @@ class ScoresScreen(BaseScreen):
         """D11: a REAL Static updated on every page change — never a toast."""
         info = self.query_one("#pagination_info", Static)
         if self._mode == "best":
-            info.update(f"{len(self._filtered)} machine(s)")
+            # R-18: best mode is one row per (machine, scale), so report both
+            # the row count and the distinct-machine count — never imply the
+            # rows are one leaderboard when they are per-scale blocks.
+            machines = len({r.cpu_model for r in self._filtered})
+            info.update(
+                f"{len(self._filtered)} best score(s) · {machines} machine(s)"
+            )
             for button_id in ("first_page", "previous_page", "next_page", "last_page"):
                 self.query_one(f"#{button_id}", Button).display = False
             return
@@ -329,6 +423,7 @@ class ScoresScreen(BaseScreen):
         """Single-pass O(n) column width optimization (shared by both modes)."""
         base_widths = {
             "rank": 8,
+            "version": 8,
             "processor_model": 30,
             "platform": 25,
             "num_threads": 8,
@@ -338,6 +433,7 @@ class ScoresScreen(BaseScreen):
         view_rows = [
             {
                 "rank": str(rank),
+                "version": f"v{result.schema_version}",
                 "processor_model": result.cpu_model,
                 "platform": result.platform,
                 "num_threads": str(result.num_threads),

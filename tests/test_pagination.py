@@ -205,4 +205,5 @@ class TestBestModeHidesPagination:
                 screen.action_next_page()
                 screen.action_first_page()
                 await pilot.pause()
-            assert len(table.columns) == columns_after_first == 6
+            # R-18: the stable column set is 6 original + Version (score scale).
+            assert len(table.columns) == columns_after_first == 7

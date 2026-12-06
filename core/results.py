@@ -273,6 +273,40 @@ def _coerce_schema_version(value: Any) -> int:
         return 1
 
 
+def schema_version_of(raw: Mapping[str, Any]) -> int:
+    """THE inference rule for a raw on-disk record's score scale (R-18).
+
+    Single source of truth, documented once so no consumer re-guesses it:
+
+    * a record that carries an explicit ``schema_version`` key (every file
+      written from R-17 on — ``core.benchmark.save_benchmark_results`` emits
+      ``"schema_version": 2`` unconditionally) is that version;
+    * a record with NO ``schema_version`` key is **v1 (legacy)**. This is not a
+      heuristic: the shipped corpus was verified at 0/4056 files carrying the
+      key (work/scratch, R-18), and the key did not exist before R-17, so
+      absence is unambiguous. Verified 2026-12-06.
+
+    Malformed values (``"not-a-number"``, ``null``, ``NaN``) coerce to ``1``
+    rather than dropping the record — history is never silently deleted.
+    """
+    return _coerce_schema_version(raw.get("schema_version"))
+
+
+def schema_version_label(version: int) -> str:
+    """Human-readable label for a score scale, used by every version indicator.
+
+    ``1`` -> ``"v1 (legacy)"`` (warmup-diluted denominator, MATH-01);
+    ``2`` -> ``"v2 (current)"`` (corrected measured-phase denominator).
+    Any other integer renders as ``"v{n}"`` so a future schema bump is still
+    labelled instead of silently rendered as legacy.
+    """
+    if version == 1:
+        return "v1 (legacy)"
+    if version == 2:
+        return "v2 (current)"
+    return f"v{version}"
+
+
 def _coerce_optional_seconds(value: Any) -> float | None:
     """An optional duration field; missing/malformed/NaN -> ``None``.
 
@@ -313,15 +347,46 @@ def group_by_cpu(
     return groups
 
 
+def group_by_version(
+    results: Iterable[BenchmarkResult],
+) -> dict[int, list[BenchmarkResult]]:
+    """Group results by schema version, keys sorted DESC (current scale first).
+
+    R-18: the segregation primitive. v1 and v2 ``ops_per_second`` values are
+    NOT on one scale (a v2 score is ``(warmup + measured) / measured`` times a
+    v1 score of the same run), so every ranking/comparison/trend consumer must
+    partition by version BEFORE comparing scores. Keys descending means the
+    current scale leads any version-major ordering built on this.
+    """
+    groups: dict[int, list[BenchmarkResult]] = {}
+    for result in results:
+        groups.setdefault(result.schema_version, []).append(result)
+    return {version: groups[version] for version in sorted(groups, reverse=True)}
+
+
 def best_per_cpu(results: Iterable[BenchmarkResult]) -> list[BenchmarkResult]:
-    """One row per CPU: the best run, ranked by ``ops_per_second`` desc."""
-    groups = group_by_cpu(results)
-    best = [
-        max(group, key=lambda r: r.ops_per_second)
-        for group in groups.values()
-        if group
-    ]
-    best.sort(key=lambda r: r.ops_per_second, reverse=True)
+    """One row per (CPU, schema version): the best run of each scale.
+
+    R-18: version-aware on purpose. A CPU with both legacy and current runs
+    yields TWO rows — its best v1 and its best v2 — because merging them into
+    one "best" would either hide the legacy result or let the (always higher)
+    v2 score silently represent it. The returned list is ordered
+    **version-major** (current scale first, then legacy), each version block
+    ranked by ``ops_per_second`` desc, so no consumer can rank a v1 row
+    against a v2 row by position alone.
+    """
+    best: list[BenchmarkResult] = []
+    # group_by_version yields keys descending (current scale first), so the
+    # blocks below are already version-major; within each block, best-first.
+    for _version, version_results in group_by_version(results).items():
+        groups = group_by_cpu(version_results)
+        block = [
+            max(group, key=lambda r: r.ops_per_second)
+            for group in groups.values()
+            if group
+        ]
+        block.sort(key=lambda r: r.ops_per_second, reverse=True)
+        best.extend(block)
     return best
 
 

@@ -139,6 +139,36 @@ RadioButton:focus {
     height: auto;
 }
 
+/* R-18: score-scale select INLINE with the Compare button. Stacking another
+   label+select row in .cpu-selection pushed #compare_button below the 32-row
+   viewport (pilot.OutOfBounds in test_compare_screen); the inline row keeps
+   the button at its former y. Textual's Horizontal does NOT content-fit a
+   Static (it expands to 1fr — probed), so every child carries an explicit
+   width or the button is pushed off the right edge. */
+.compare-controls {
+    width: 100%;
+    height: auto;
+    margin-bottom: $space-1;
+}
+
+#version_label {
+    width: 7;
+    height: 1;
+    margin-top: 1;
+    margin-right: $space-1;
+}
+
+.version-select {
+    width: 22;
+    margin-right: $space-2;
+}
+
+.compare-btn {
+    width: auto;
+    min-width: 18;
+    margin-bottom: 0;
+}
+
 /* ============================================
    LOADING DISPLAY
    ============================================ */
@@ -280,6 +310,25 @@ RadioButton:focus {
 }
 
 .form-error.visible {
+    display: block;
+}
+
+/* ============================================
+    R-18 SCORE-SCALE NOTE
+    (ScoresScreen / InsightsScreen / CompareCPU: the v1-vs-v2 discontinuity
+    warning. Amber caution tone — same display:none + .visible class pattern
+    as .form-error; screens toggle the CLASS, never the display attribute.)
+    ============================================ */
+
+.version-note {
+    color: $color-warning;
+    text-style: italic;
+    margin-top: 0;
+    margin-bottom: 1;
+    display: none;
+}
+
+.version-note.visible {
     display: block;
 }
 

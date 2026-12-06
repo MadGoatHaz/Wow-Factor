@@ -8,6 +8,8 @@ import os
 from datetime import datetime, timezone
 from typing import List, Dict, Any, Tuple
 
+from core.results import schema_version_of
+
 logger = logging.getLogger(__name__)
 
 #: R-07 (plan §6.2): exports ALWAYS go here — never the CWD. Created on demand.
@@ -116,6 +118,8 @@ class XmlExporter:
                     f.write(f'    <platform>{XmlExporter._escape_xml(platform)}</platform>\n')
                     f.write(f'    <frequency>{XmlExporter._escape_xml(str(frequency))}</frequency>\n')
                     f.write(f'    <threads>{threads}</threads>\n')
+                    # R-18: explicit score scale (v1 legacy / v2 current).
+                    f.write(f'    <schema_version>{schema_version_of(score)}</schema_version>\n')
                     f.write('  </benchmark>\n')
                 f.write('</benchmarks>\n')
         except IOError as e:
@@ -172,6 +176,8 @@ class YamlExporter:
                     f.write(f'    platform: "{platform}"\n')
                     f.write(f'    frequency: "{frequency}"\n')
                     f.write(f'    threads: {threads}\n')
+                    # R-18: explicit score scale (v1 legacy / v2 current).
+                    f.write(f'    schema_version: {schema_version_of(score)}\n')
         except IOError as e:
             logger.error("YAML export failed for %s: %s", filepath, e)
             raise
@@ -199,7 +205,7 @@ class CsvExporter:
                 writer.writerow([
                     'id', 'cpu', 'score', 'timestamp',
                     'platform', 'frequency', 'threads',
-                    'duration_seconds', 'total_operations'
+                    'duration_seconds', 'total_operations', 'schema_version'
                 ])
                 for idx, score in enumerate(sorted_scores, start=1):
                     system = score.get('system', {})
@@ -217,10 +223,13 @@ class CsvExporter:
                     threads = score.get('num_threads', 1)
                     duration = score.get('duration_seconds', 0)
                     total_ops = score.get('total_operations', 0)
+                    # R-18: the score scale is exported EXPLICITLY. A CSV row
+                    # with no version column lets a v1 (warmup-diluted) and a
+                    # v2 (corrected) score be compared as if equivalent later.
                     writer.writerow([
                         idx, cpu, score_value, timestamp,
                         platform, frequency, threads,
-                        duration, total_ops
+                        duration, total_ops, schema_version_of(score)
                     ])
         except IOError as e:
             logger.error("CSV export failed for %s: %s", filepath, e)

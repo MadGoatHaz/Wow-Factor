@@ -14,6 +14,12 @@ This is the product's headline feature. Repairs landed here:
   * stats read TYPED ``core.results`` accessors — the old ``_calc_stats`` did
     ``s.get("ops_per_second")`` on raw dicts, one flat-read violation away from
     the V12 bug class;
+  * R-18 (score-version honesty): the comparison is ALWAYS scoped to ONE score
+    scale via a Scale select (default: the current/highest version present).
+    ``AnalyticsEngine.compare_cpu_profiles`` receives that version, so a v1-only
+    CPU can never be compared against a v2-only CPU — the engine returns a
+    scale-naming error and no verdict is rendered. The banner and bar-chart
+    title name the scale; ``_calc_stats`` reads only that scale's rows.
   * no ``[dim]`` markup anywhere (it violates the high-contrast theme's own
     no-dim rule, §2.6.3).
 
@@ -43,7 +49,12 @@ from textual_plotext import PlotextPlot
 
 from core.analytics_engine import AnalyticsEngine
 from core.benchmark import format_large_number
-from core.results import BenchmarkResult, load_results, unique_cpu_models
+from core.results import (
+    BenchmarkResult,
+    load_results,
+    schema_version_label,
+    unique_cpu_models,
+)
 
 from ui.shared import (
     app_gradient_ramp,
@@ -106,8 +117,23 @@ class CompareCPUScreen(BaseScreen):
                     id="second_cpu_select",
                     classes="cpu-select form-input",
                 )
-            yield Button("Compare CPUs", id="compare_button", variant="primary",
-                         classes="action-btn")
+            # R-18: the comparison is ALWAYS scoped to one score scale. v1
+            # (legacy) and v2 (current) ops/sec are not comparable — comparing
+            # across them would manufacture a 1x-6x "winner" purely from the
+            # R-17 denominator fix. The scale select sits INLINE with the
+            # Compare button: stacking another label+select row pushed the
+            # button out of the 32-row viewport (pilot.OutOfBounds).
+            with Horizontal(classes="compare-controls"):
+                yield Static("Scale:", id="version_label",
+                             classes="form-label")
+                yield Select(
+                    [],
+                    prompt="-- v --",
+                    id="version_select",
+                    classes="version-select",
+                )
+                yield Button("Compare CPUs", id="compare_button",
+                             variant="primary", classes="compare-btn")
             yield Static("LOADING CPUs…", id="loading_display")
             yield Static("", id="verdict_banner", classes="verdict-banner")
             yield DataTable(id="comparison_table", classes="result-table")
@@ -144,6 +170,7 @@ class CompareCPUScreen(BaseScreen):
         self._results = results
         self.available_cpus = unique_cpu_models(results)
         self._populate_select_widgets()
+        self._populate_version_select()
         self.query_one("#loading_display", Static).display = False
         if len(self.available_cpus) < 2:
             # Empty state (plan §4.4): honest, with the way forward.
@@ -162,6 +189,30 @@ class CompareCPUScreen(BaseScreen):
         self.query_one("#first_cpu_select", Select).set_options(options)
         self.query_one("#second_cpu_select", Select).set_options(options)
 
+    def _populate_version_select(self) -> None:
+        """R-18: offer one option per score scale present; default to the
+        CURRENT (highest) scale so new v2 runs compare against v2 runs."""
+        versions = sorted({r.schema_version for r in self._results}, reverse=True)
+        options = [
+            (schema_version_label(version), version) for version in versions
+        ]
+        if not options:
+            options = [("No results", 0)]
+        select = self.query_one("#version_select", Select)
+        select.set_options(options)
+        if versions:
+            select.value = versions[0]
+
+    def _get_selected_version(self) -> int | None:
+        """The score scale the user selected for this comparison (R-18)."""
+        value = self.query_one("#version_select", Select).value
+        if value is Select.NULL or value == Select.NULL:
+            return None
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return None
+
     # ------------------------------------------------------------- compare
 
     def _get_selected_cpu(self, select_id: str) -> str:
@@ -171,8 +222,19 @@ class CompareCPUScreen(BaseScreen):
             return ""
         return str(value)
 
-    def _cpu_results(self, cpu_model: str) -> list[BenchmarkResult]:
-        return [r for r in self._results if r.cpu_model == cpu_model]
+    def _cpu_results(
+        self, cpu_model: str, schema_version: int | None = None
+    ) -> list[BenchmarkResult]:
+        """That CPU's results, optionally scoped to ONE score scale (R-18).
+
+        Scoping is mandatory for any comparison: a CPU's v1 and v2 runs are on
+        different denominators, so their stats must never share a mean.
+        """
+        return [
+            r for r in self._results
+            if r.cpu_model == cpu_model
+            and (schema_version is None or r.schema_version == schema_version)
+        ]
 
     @on(Button.Pressed, "#compare_button")
     def _handle_compare(self, event: Button.Pressed) -> None:
@@ -196,15 +258,22 @@ class CompareCPUScreen(BaseScreen):
             )
             return
 
+        # R-18: the comparison is scoped to the selected score scale. When a
+        # CPU has no results on that scale the engine returns an error naming
+        # the scale — a v1-only CPU can never be compared against a v2-only
+        # CPU, and no cross-scale verdict is ever rendered.
+        version = self._get_selected_version()
         engine = AnalyticsEngine()
-        comparison = engine.compare_cpu_profiles(first_cpu, second_cpu)
+        comparison = engine.compare_cpu_profiles(
+            first_cpu, second_cpu, schema_version=version
+        )
         if "error" in comparison:
             self.app.notify(
                 f"Comparison failed: {comparison['error']}", severity="error"
             )
             return
 
-        self._display_comparison(first_cpu, second_cpu, comparison)
+        self._display_comparison(first_cpu, second_cpu, comparison, version)
 
     def action_focus_first(self) -> None:
         self.query_one("#first_cpu_select", Select).focus()
@@ -232,10 +301,20 @@ class CompareCPUScreen(BaseScreen):
         }
 
     def _display_comparison(
-        self, cpu1_name: str, cpu2_name: str, comparison: dict
+        self,
+        cpu1_name: str,
+        cpu2_name: str,
+        comparison: dict,
+        schema_version: int | None = None,
     ) -> None:
-        stats1 = self._calc_stats(self._cpu_results(cpu1_name))
-        stats2 = self._calc_stats(self._cpu_results(cpu2_name))
+        # R-18: stats come ONLY from the compared scale — a CPU's v1 and v2
+        # runs never share an avg/max/min/std-dev row.
+        stats1 = self._calc_stats(self._cpu_results(cpu1_name, schema_version))
+        stats2 = self._calc_stats(self._cpu_results(cpu2_name, schema_version))
+        scale_label = (
+            schema_version_label(schema_version)
+            if schema_version is not None else "mixed scales"
+        )
 
         # D21: verdict banner — glyph + text, never color alone.
         banner = self.query_one("#verdict_banner", Static)
@@ -246,17 +325,18 @@ class CompareCPUScreen(BaseScreen):
         flat = theme_token(self.app, "color-delta-flat")
         if abs(delta) < 0.05:
             banner.update(
-                f"[{flat}]─ TIE — no measurable difference between the two CPUs[/{flat}]"
+                f"[{flat}]─ TIE — no measurable difference between the two CPUs "
+                f"on the {scale_label} scale[/{flat}]"
             )
         elif winner == cpu1_name:
             banner.update(
                 f"[{up}]WINNER: {cpu1_name} ▲ +{abs(delta):.1f}% "
-                f"vs {cpu2_name}[/{up}]"
+                f"vs {cpu2_name} · {scale_label} scale[/{up}]"
             )
         else:
             banner.update(
                 f"[{up}]WINNER: {cpu2_name} ▲ +{abs(delta):.1f}% "
-                f"vs {cpu1_name}[/{up}]"
+                f"vs {cpu1_name} · {scale_label} scale[/{up}]"
             )
         banner.display = True
 
@@ -306,14 +386,15 @@ class CompareCPUScreen(BaseScreen):
 
             table.add_row(display_name, cell1_value, cell2_value, delta_cell)
 
-        # Bar comparison of the two means (plan §4.4).
+        # Bar comparison of the two means (plan §4.4) — R-18: the title names
+        # the scale so the bars can never be read as cross-version.
         bar = self.query_one("#compare_bar_plot", PlotextPlot)
         bar.plt.clear_data()
         bar.plt.bar(
             [cpu1_name[:12], cpu2_name[:12]],
             [stats1["avg"], stats2["avg"]],
         )
-        bar.plt.title("Average OPS/sec")
+        bar.plt.title(f"Average OPS/sec — {scale_label} scale")
         bar.plt.ylabel("Ops/Second")
         bar.refresh()
 
