@@ -447,9 +447,31 @@ def scan_results(
     shows and the set it deletes are the same list.)
 
     ``valid_records`` keeps the historical raw-dict shape (nested ``system``)
-    that ``core.benchmark`` and ``core.analytics_engine`` consume; it is
-    filtered by :func:`is_valid_result`, the documented mirror of the old
-    inline presence check.
+    that ``core.benchmark`` and ``core.analytics_engine`` consume.
+
+    TWO GATES, in this order (FIX-MALFORMED-VALUE):
+
+    1. :func:`is_valid_result` — the SHAPE gate, a pure presence check kept
+       exactly as it was (it is the documented mirror of the old inline check
+       and is pinned by the contract tests).
+    2. :func:`parse_result` — the VALUE gate. A record can satisfy the shape
+       and still carry a ``ops_per_second`` that is not a number
+       (``"not a number"``, ``null``, a list). ``ResultIndex`` already rejects
+       those (``parse_result`` returns ``None`` -> the file is classified
+       ``"invalid"``), but this reader used to accept them, because
+       ``_get_all_valid_scores`` feeds its output straight into
+       ``statistics.mean`` / ``min`` / ``max`` in
+       ``core.analytics_engine``. One such file — readable UTF-8, valid JSON,
+       correct shape — made ``Insights`` die with
+       ``TypeError: can't convert type 'str' to numerator/denominator`` while
+       ``Scores`` (which reads through ``ResultIndex``) stayed fine. That is
+       the same divergent-reader defect class as FIX-D06, one level deeper:
+       both readers now apply the SAME contract, so a record counted invalid by
+       the index is also skipped by the raw-dict reader, and the analytics
+       engine can no longer be handed a value it cannot compute over.
+
+    The record is MARKED INVALID, never rewritten and never deleted — the file
+    stays on disk exactly as it is, and ``Settings -> Data`` still counts it.
     """
     target = directory if directory is not None else BENCHMARK_DIR
     records: list[dict] = []
@@ -459,10 +481,16 @@ def scan_results(
         if error is not None:
             failures.append((name, error))
             continue
-        if is_valid_result(payload):
-            records.append(payload)
-        else:
+        if not is_valid_result(payload):
             failures.append((name, "invalid-record"))
+            continue
+        # THE value gate. ``parse_result`` never raises; ``None`` means "this
+        # record's fields cannot be coerced", which is precisely the case that
+        # used to crash a screen downstream.
+        if parse_result(payload) is None:
+            failures.append((name, "uncoercible-value"))
+            continue
+        records.append(payload)
     return records, failures
 
 

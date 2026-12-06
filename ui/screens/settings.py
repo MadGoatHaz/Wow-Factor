@@ -244,7 +244,19 @@ class SettingsScreen(BaseScreen):
             return
         # Live-apply (V16: app.theme assignment works at runtime) + persist.
         self.app.theme = theme_name
-        self._config.set_setting(THEME_SETTING_KEY, theme_name)
+        # FIX-D18: ``set_setting`` returns False when the write failed, and this
+        # return used to be discarded — an unwritable config dir left the theme
+        # changed LIVE and the success toast raised, while nothing was written
+        # and the preference reverted on restart with no trace. The live apply
+        # stays (it is the point of the control); the failure is now stated.
+        if not self._config.set_setting(THEME_SETTING_KEY, theme_name):
+            self.app.notify(
+                f"Theme set to {theme_name} for this session, but it could "
+                "NOT be saved — the settings file is not writable. It will "
+                "revert on restart.",
+                severity="error",
+            )
+            return
         self.app.notify(f"Theme: {theme_name}", severity="success")
 
     # ----------------------------------------------------------- switches
@@ -266,7 +278,19 @@ class SettingsScreen(BaseScreen):
         self._persist_switch(CEREMONY_SETTING_KEY, event.switch.value)
 
     def _persist_switch(self, key: str, value: bool) -> None:
-        self._config.set_setting(key, value)
+        """Persist one preference and SAY SO when it could not be (FIX-D18).
+
+        The control is left as the user set it — reverting it would fight the
+        widget — but the failure is reported with the consequence named, so a
+        preference that silently reverts on restart is no longer silent.
+        """
+        if self._config.set_setting(key, value):
+            return
+        self.app.notify(
+            f"Setting '{key}' could NOT be saved — the settings file is not "
+            "writable. It will revert on restart.",
+            severity="error",
+        )
 
     # --------------------------------------------------------------- data
 

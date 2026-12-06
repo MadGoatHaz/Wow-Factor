@@ -66,11 +66,47 @@ class Validation:
             return (None, f"Thread count must not exceed {max_threads} (CPU cores).")
         return (threads, None)
 
+    #: The ONE batch-run bound, shared by every screen (FIX-D16).
+    #:
+    #: WHY THE FLOOR IS 1 AND NOT 2
+    #: ----------------------------
+    #: Two validators used to disagree about this field: this one required
+    #: ``>= 2`` while ``ui/screens/profiles.py`` allowed ``>= 1``, and
+    #: ``ui/screens/benchmark.py`` prefills the Run screen from the saved
+    #: profile — so a profile the app itself saved with ``batch_runs = 1`` was
+    #: refused by the Run screen with "Batch runs must be at least 2." The
+    #: floor is 1 because:
+    #:
+    #: 1. The Run screen's OWN single-run path already uses a run count of 1
+    #:    (``ui/screens/benchmark.py`` sets ``num_batch_runs = 1`` for SINGLE
+    #:    mode and never validates it). A validator that rejects a value the
+    #:    same screen produces is internally inconsistent.
+    #: 2. A 1-run batch fabricates nothing: it writes exactly one record, the
+    #:    per-run table shows one row, the AVERAGE row equals that run
+    #:    (``sum(...)/len(...)`` — there is no ``n - 1`` anywhere in the batch
+    #:    path), and the progress bar is determinate with ``total = 1``.
+    #: 3. The statistical argument for ``>= 2`` (one sample has no variance) is
+    #:    already handled honestly DOWNSTREAM: ``sample_std_dev`` returns
+    #:    ``None`` for ``n < 2`` and Insights renders "not computable" rather
+    #:    than inventing a zero. Nothing is wrong with the configuration, so
+    #:    there is no correctness reason to refuse it.
+    #: 4. Neither the config schema (``BenchmarkDefaults`` / ``validate_config``
+    #:    only require "is a number") nor the Profiles screen bounds it, so the
+    #:    ``>= 2`` floor existed nowhere except as an arbitrary asymmetry.
+    #:
+    #: The CEILING (100) is unchanged and was never in dispute.
+    BATCH_RUNS_MIN = 1
+    BATCH_RUNS_MAX = 100
+
     def validate_batch_runs(self, value: str) -> tuple:
         """
         Validate the batch run count.
 
-        Batch runs must be an integer within [2, 100].
+        Batch runs must be an integer within
+        ``[Validation.BATCH_RUNS_MIN, Validation.BATCH_RUNS_MAX]`` = [1, 100].
+        This is the ONLY batch-run bound in the package: both the Run screen
+        and the Profiles screen call it (FIX-D16), so a value the Profiles
+        screen accepts can never be rejected by the Run screen.
 
         Args:
             value: Raw string from the input widget.
@@ -84,10 +120,12 @@ class Validation:
             runs = int(value)
         except ValueError:
             return (None, f"'{value}' is not a valid integer for batch runs.")
-        if runs < 2:
-            return (None, "Batch runs must be at least 2.")
-        if runs > 100:
-            return (None, "Batch runs must not exceed 100.")
+        if runs < self.BATCH_RUNS_MIN:
+            return (None, f"Batch runs must be at least {self.BATCH_RUNS_MIN}.")
+        if runs > self.BATCH_RUNS_MAX:
+            return (
+                None, f"Batch runs must not exceed {self.BATCH_RUNS_MAX}."
+            )
         return (runs, None)
 
 

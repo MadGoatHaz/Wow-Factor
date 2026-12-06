@@ -198,11 +198,33 @@ class TestScoresSuspectDisclosure:
                 "the genuine row must NOT be marked"
             )
 
-            note = screen.query_one("#version_note")
-            assert "visible" in note.classes
-            text = note.render().plain
-            assert "physically implausible" in text
-            assert "not deleted or re-scored" in text
+            # FIX-D03: the suspect warning and the R-18 score-scale disclosure
+            # are now TWO widgets. This test used to read both off
+            # ``#version_note``, which is exactly how the scale legend got
+            # clobbered: the suspect branch wrote the same widget second and
+            # destroyed the legend. Both disclosures are asserted here, and
+            # both must be RENDERED (``.visible`` in the classes is not enough
+            # — an inline ``display`` attribute used to outrank it).
+            suspect_note = screen.query_one("#suspect_note")
+            assert "visible" in suspect_note.classes
+            suspect_text = suspect_note.render().plain
+            assert "physically implausible" in suspect_text
+            assert "not deleted or re-scored" in suspect_text
+
+            version_note = screen.query_one("#version_note")
+            assert "visible" in version_note.classes
+            version_text = version_note.render().plain
+            assert "SCORE SCALE" in version_text, (
+                "the R-18 scale legend was clobbered by the suspect warning"
+            )
+            assert "NOT comparable" in version_text
+
+            strips = "".join(
+                "".join(seg.text for seg in strip)
+                for strip in pilot.app.screen._compositor.render_strips()
+            )
+            assert "physically implausible" in strips, "suspect note not painted"
+            assert "SCORE SCALE" in strips, "scale legend not painted"
             assert pilot.app._exception is None
 
     async def test_clean_corpus_shows_no_suspect_marker(

@@ -27,7 +27,15 @@ Fixes landed here:
     column; BEST-PER-CPU ranks WITHIN each schema-version block (``best_per_cpu``
     is version-aware, medals restart per block) so a v1 (legacy, warmup-diluted)
     run is never presented as outranking — or being outranked by — a v2 (current)
-    run; a mixed corpus shows an explicit "scales are NOT comparable" warning.
+    run; a mixed corpus shows an explicit "scales are NOT comparable" warning;
+  * D-03 — the scale disclosure (``#version_note``) and the suspect-score
+    warning (``#suspect_note``) are TWO widgets. They used to share one, so the
+    suspect branch — which always ran second — overwrote the scale legend and
+    the R-18 disclosure was never shown on a single-scale corpus;
+  * D-10 — no class-toggled widget carries an inline ``display`` attribute. An
+    inline style outranks a class rule, so the mount-time ``display = False``
+    made ``add_class("visible")`` a permanent no-op and both honesty notes
+    (corrupt-file count, scale legend) were written and never painted.
 """
 
 from __future__ import annotations
@@ -161,11 +169,25 @@ class ScoresScreen(BaseScreen):
                     yield Button("Next", id="next_page", variant="default")
                     yield Button("Last", id="last_page", variant="default")
             yield Static("SCANNING RESULTS…", id="status_display")
+            # FIX-D10: NO inline ``display = False`` at mount. These two
+            # Statics are class-toggled (``.form-error``/``.version-note`` are
+            # ``display: none`` in styles.tcss until ``.visible`` flips them),
+            # and an INLINE style attribute BEATS a class rule — so hiding them
+            # with the attribute made ``add_class("visible")`` a no-op and the
+            # warning could never render. Stylesheet visibility is the ONLY
+            # switch here (styles.tcss says the same thing: "toggle the CLASS,
+            # never the attribute").
             yield Static("", id="data_note", classes="form-error")
-            # R-18: score-scale warning — visible only when the corpus mixes
-            # schema versions (class-toggled; .version-note is display:none in
-            # styles.tcss until .visible flips it).
+            # R-18: score-scale disclosure. Two SEPARATE widgets (FIX-D03):
+            # the scale legend and the suspect-score warning used to share
+            # ``#version_note``, so whichever wrote second CLOBBERED the
+            # first. On the user's real corpus (0 files carry ``schema_version``
+            # -> a single v1 scale) the suspect branch fired second and the
+            # scale legend was silently overwritten and never shown — which
+            # defeats the whole R-18 safeguard, because R-18 exists precisely
+            # because v1 and v2 scores are not comparable.
             yield Static("", id="version_note", classes="version-note")
+            yield Static("", id="suspect_note", classes="version-note")
             yield DataTable(id="scores_table", classes="result-table", zebra_stripes=True)
             with Horizontal(classes="action-buttons"):
                 yield Button(
@@ -177,7 +199,13 @@ class ScoresScreen(BaseScreen):
 
     def on_mount(self) -> None:
         self.query_one("#app-header", WowFactorHeader).update_title("SCORES")
-        self.query_one("#data_note", Static).display = False
+        # FIX-D10: ``#data_note`` is NOT hidden here any more. It starts hidden
+        # because ``.form-error`` is ``display: none`` in the stylesheet; the
+        # inline ``display = False`` this replaced overrode the ``.visible``
+        # class rule forever, so the corrupt-file note was written and never
+        # painted (runtime-measured: work/scratch/uistateconfig/probe_before2.log
+        # P2b — ``display = False``, ``styles.display = none``, classes already
+        # contained ``visible``, text absent from the compositor output).
         self.query_one("#run_benchmark_button", Button).display = False
         # R-05: inline skeleton + threaded worker; no LoadingOverlay, no UI-thread scan.
         self.query_one("#status_display", Static).display = True
@@ -212,6 +240,9 @@ class ScoresScreen(BaseScreen):
         status.update("")
         status.display = False
 
+        # FIX-D10: class-only visibility. The old ``else: note.display = False``
+        # re-applied the inline attribute that had already made the note
+        # invisible at mount, so even a LATER corrupt file could not show it.
         note = self.query_one("#data_note", Static)
         if counts.corrupt:
             note.update(
@@ -219,12 +250,16 @@ class ScoresScreen(BaseScreen):
             )
             note.add_class("visible")
         else:
-            note.display = False
+            note.remove_class("visible")
 
         # R-18: score-scale indicator. A mixed v1/v2 corpus gets the explicit
         # warning; a single-scale corpus gets a one-line legend so the Version
         # column is never mysterious. Class-toggled (never .display — the R-14
         # lesson: inline display fights the stylesheet's .visible rule).
+        #
+        # FIX-D03: this widget now carries the SCALE disclosure ONLY. The
+        # suspect-score warning moved to its own ``#suspect_note`` below, so
+        # neither can overwrite the other.
         version_note = self.query_one("#version_note", Static)
         scale_counts = _scale_counts(results)
         if len(scale_counts) > 1:
@@ -254,10 +289,17 @@ class ScoresScreen(BaseScreen):
         # CLOSE-OUT §3.5: disclose impossible scores WHERE they are shown. The
         # top of the leaderboard is exactly where the user forms an opinion
         # about their hardware, so the count and the worst example belong here.
+        #
+        # FIX-D03: written to ``#suspect_note``, NOT to ``#version_note``. The
+        # shared widget meant this always ran second and replaced the scale
+        # legend — so on a single-scale corpus (the user's real 4056-file
+        # corpus: 0 files carry ``schema_version``) the R-18 disclosure was
+        # computed and then destroyed before it could be seen.
+        suspect_note = self.query_one("#suspect_note", Static)
         _, suspect = split_plausible(results)
         if suspect:
             worst = max(suspect, key=lambda r: r.ops_per_second)
-            version_note.update(
+            suspect_note.update(
                 f"⚠ {len(suspect)} result(s) are physically implausible and are "
                 f"marked SUSPECT in the table — e.g. "
                 f"{format_large_number(worst.ops_per_second)} ops/sec over "
@@ -265,7 +307,9 @@ class ScoresScreen(BaseScreen):
                 "They are flagged, not deleted or re-scored: your stored history "
                 "is untouched. Do not compare against them."
             )
-            version_note.add_class("visible")
+            suspect_note.add_class("visible")
+        else:
+            suspect_note.remove_class("visible")
 
         self.query_one("#run_benchmark_button", Button).display = False
         self.current_page = 1

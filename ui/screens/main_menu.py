@@ -77,6 +77,19 @@ class MainMenuScreen(BaseScreen):
                 yield Static(BANNER_FIGLET, classes="neon-title menu-banner")
             yield Static(SCANLINE_RULE, classes="scanline-rule")
             yield Static("SCANNING…", id="status_strip")
+            # FIX-D10: class-toggled only. ``.form-error`` is ``display: none``
+            # in styles.tcss until ``.visible`` flips it, and an inline style
+            # attribute BEATS a class rule — the mount-time ``display = False``
+            # this replaced made ``add_class("visible")`` a permanent no-op, so
+            # the "requires ≥1 result" hint was written and never painted
+            # (runtime-measured: probe_before2.log P2a).
+            #
+            # It also sits DIRECTLY BELOW the status strip it explains, not at
+            # the foot of the menu. The menu is a VerticalScroll whose content
+            # is ~74 rows in a 29-row viewport at 120x32 (measured), so a hint
+            # at the bottom was reachable only by scrolling — un-hidden, but
+            # still not seen. Adjacent to "NO RESULTS YET" it is in the fold.
+            yield Static("", id="empty_hint", classes="form-error")
             with Container(classes="menu-grid neon-panel"):
                 yield Static("RUN", classes="section-title")
                 yield Button("Run Benchmark", id="nav_run", variant="primary",
@@ -102,14 +115,12 @@ class MainMenuScreen(BaseScreen):
                              classes="action-btn")
                 yield Button("Quit", id="nav_quit", variant="default",
                              classes="action-btn")
-            yield Static("", id="empty_hint", classes="form-error")
         yield Footer()
 
     def on_mount(self) -> None:
         self.query_one("#app-header", WowFactorHeader).update_title(
             "BENCHMARK INTERFACE"
         )
-        self.query_one("#empty_hint", Static).display = False
         # R-05: threaded worker; the strip shows SCANNING… until it resolves.
         self.run_worker(
             self._load_counts, thread=True, group="data_loading", exclusive=True
@@ -132,15 +143,19 @@ class MainMenuScreen(BaseScreen):
 
     def _render_strip(self, counts) -> None:
         strip = self.query_one("#status_strip", Static)
+        hint = self.query_one("#empty_hint", Static)
         if counts.valid == 0:
             strip.update("NO RESULTS YET — run a benchmark to begin")
             # Empty state (plan §4.1): result-dependent sections disabled.
             for button_id in _RESULT_DEPENDENT_BUTTONS:
                 self.query_one(f"#{button_id}", Button).disabled = True
-            hint = self.query_one("#empty_hint", Static)
             hint.update("Scores / Compare / Insights require ≥1 result")
             hint.add_class("visible")
             return
+        # FIX-D10: the hint is hidden by REMOVING THE CLASS, never by setting
+        # ``display`` — a re-scan that goes non-empty -> empty -> non-empty must
+        # be able to hide it again, and an inline attribute could not.
+        hint.remove_class("visible")
         last = counts.last_timestamp or "—"
         # CLOSE-OUT §3.3: the scale belongs in the front-door strip. Stating
         # "4056 runs" with no qualifier is the exact wording that lets a user

@@ -282,6 +282,68 @@ class ConfigManager:
         """Get all saved profiles."""
         return self._profiles
 
+    def _snapshot_profiles(self) -> dict[str, BenchmarkProfile]:
+        """A shallow copy of the profile map, for FIX-D17 rollback.
+
+        The profiles themselves are NOT deep-copied: every mutation this class
+        performs replaces a map ENTRY or rewrites the four scalar fields of a
+        ``BenchmarkDefaults``, and :meth:`_restore_profiles` rewrites those
+        scalars back from a copy of the defaults. A deep copy would also work
+        but would detach the restored objects from the ones any caller is
+        still holding.
+        """
+        snapshot: dict[str, BenchmarkProfile] = {}
+        for name, profile in self._profiles.items():
+            snapshot[name] = BenchmarkProfile(
+                name=profile.name,
+                defaults=BenchmarkDefaults(
+                    duration=profile.defaults.duration,
+                    num_threads=profile.defaults.num_threads,
+                    batch_runs=profile.defaults.batch_runs,
+                    cooldown_seconds=profile.defaults.cooldown_seconds,
+                ),
+                created_at=profile.created_at,
+            )
+        return snapshot
+
+    def _restore_profiles(self, snapshot: dict[str, BenchmarkProfile]) -> None:
+        """Put ``self._profiles`` back to ``snapshot``, IN PLACE.
+
+        In-place on purpose: :meth:`get_all_profiles` hands out the live dict,
+        so rebinding ``self._profiles`` would leave every existing caller
+        looking at a stale map.
+        """
+        self._profiles.clear()
+        self._profiles.update(snapshot)
+
+    def _save_profiles_or_rollback(
+        self, snapshot: dict[str, BenchmarkProfile], action: str, subject: str
+    ) -> bool:
+        """Persist, and roll the in-memory map back if the write failed.
+
+        FIX-D17 (D-17): ``create_profile`` / ``update_profile`` /
+        ``delete_profile`` each mutated ``self._profiles`` BEFORE calling
+        ``save_profiles()`` and returned the save's bool without undoing
+        anything. On a failed save the UI correctly said "Failed to create
+        profile" and skipped its refresh — but the profile was already in
+        memory, and ``ConfigManager`` is a process-wide singleton shared by
+        every screen, so navigating away and back mounted a fresh
+        ``ProfilesScreen`` over the SAME manager and listed a profile that was
+        never written. For delete the divergence runs the other way: memory
+        lost the profile, disk kept it, and the "deleted" profile RESURRECTED
+        on the next start. Both directions are closed here — memory and disk
+        now move together or not at all.
+        """
+        if self.save_profiles():
+            logger.info("%s profile '%s' persisted", action, subject)
+            return True
+        self._restore_profiles(snapshot)
+        logger.error(
+            "Could not persist %s of profile '%s' — in-memory state rolled "
+            "back to match disk", action, subject,
+        )
+        return False
+
     def create_profile(
         self,
         name: str,
@@ -290,7 +352,11 @@ class ConfigManager:
         batch_runs: int = 5,
         cooldown_seconds: int = 5,
     ) -> bool:
-        """Create a new benchmark profile."""
+        """Create a new benchmark profile.
+
+        Returns False — with NO in-memory trace of the new profile — when the
+        write fails (FIX-D17).
+        """
         if name in self._profiles:
             logger.warning("Profile '%s' already exists", name)
             return False
@@ -302,19 +368,24 @@ class ConfigManager:
             cooldown_seconds=cooldown_seconds,
         )
 
+        snapshot = self._snapshot_profiles()
         self._profiles[name] = BenchmarkProfile(name=name, defaults=defaults)
-        logger.info("Created profile '%s'", name)
-        return self.save_profiles()
+        return self._save_profiles_or_rollback(snapshot, "created", name)
 
     def delete_profile(self, name: str) -> bool:
-        """Delete a benchmark profile."""
+        """Delete a benchmark profile.
+
+        Returns False — with the profile STILL PRESENT — when the write fails
+        (FIX-D17), so a delete that could not be persisted never leaves memory
+        and disk disagreeing.
+        """
         if name not in self._profiles:
             logger.warning("Profile '%s' does not exist", name)
             return False
 
+        snapshot = self._snapshot_profiles()
         del self._profiles[name]
-        logger.info("Deleted profile '%s'", name)
-        return self.save_profiles()
+        return self._save_profiles_or_rollback(snapshot, "deleted", name)
 
     def update_profile(
         self,
@@ -324,11 +395,18 @@ class ConfigManager:
         batch_runs: int | None = None,
         cooldown_seconds: int | None = None
     ) -> bool:
-        """Update an existing profile."""
+        """Update an existing profile.
+
+        The four fields are rewritten in place on the live ``BenchmarkDefaults``
+        (so callers holding the profile see the change), which is exactly why
+        the rollback has to restore the FIELD VALUES and not merely the map —
+        FIX-D17.
+        """
         if name not in self._profiles:
             logger.warning("Profile '%s' does not exist", name)
             return False
 
+        snapshot = self._snapshot_profiles()
         profile = self._profiles[name]
 
         if duration is not None:
@@ -340,7 +418,7 @@ class ConfigManager:
         if cooldown_seconds is not None:
             profile.defaults.cooldown_seconds = cooldown_seconds
 
-        return self.save_profiles()
+        return self._save_profiles_or_rollback(snapshot, "updated", name)
 
 
 config_manager: ConfigManager = ConfigManager()

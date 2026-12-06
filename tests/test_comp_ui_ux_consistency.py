@@ -48,9 +48,24 @@ class TestHelpScreenLiveKeymap:
             for key in WowFactorTUI.SCREENS:
                 assert key.replace("_", " ").upper() in content
             # Real bindings from real screens appear in the generated text.
-            assert "ctrl+s" in content      # BenchmarkScreen
-            assert "pageup" in content      # ScoresScreen
-            assert "ctrl+q" in content      # MainMenuScreen
+            #
+            # FIX-D15: keys are rendered the way the FOOTER renders them —
+            # ``App.get_key_display`` — so ``ctrl+s`` reads ``^s``, ``ctrl+q``
+            # reads ``^q`` and ``pageup`` reads ``pgup``. The old assertions
+            # pinned the raw ``Binding.key`` strings, which only ever matched
+            # because Help read ``getattr(cls, "BINDINGS")`` and dropped every
+            # inherited binding; the authoritative comparison (Help vs the
+            # framework's own merge, for every registered screen) lives in
+            # tests/test_uistate_config_batch.py::TestD15HelpKeymapMatchesTheFooter.
+            assert "^s" in content        # BenchmarkScreen  ctrl+s -> Start
+            assert "^x" in content        # BenchmarkScreen  ctrl+x -> Stop
+            assert "pgup" in content      # ScoresScreen     pageup -> Previous page
+            assert "^q" in content        # MainMenuScreen   ctrl+q -> Quit
+            # the bindings every screen INHERITS from BaseScreen must be listed
+            assert "?" in content         # help
+            assert content.count("esc") >= 8, (
+                "escape is inherited by every non-modal screen"
+            )
 
     async def test_help_states_palette_and_a11y_honesty(self):
         from textual.widgets import Static

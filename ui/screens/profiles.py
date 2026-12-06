@@ -25,12 +25,18 @@ from textual.binding import Binding
 from textual.containers import Container, Horizontal, VerticalScroll
 from textual.widgets import Button, DataTable, Footer, Input, Label, Static
 
+from core.validation import Validation
+
 from ui.messages import ProfileCreatedMessage
 from ui.settings_keys import ACTIVE_PROFILE_SETTING_KEY
 from ui.shared import app_gradient_ramp, colorize_text_gradient, WowFactorHeader
 
 from .base_screen import BaseScreen
 from .confirmation import ConfirmModal
+
+#: The package's single batch-run validator (FIX-D16). Module-level so both the
+#: validation path and any future caller share one instance and one bound.
+_validation = Validation()
 
 
 class ProfilesScreen(BaseScreen):
@@ -156,12 +162,24 @@ class ProfilesScreen(BaseScreen):
         return name
 
     def action_set_active(self) -> None:
-        """Enter / Set Active — persist the active profile (fixes D5)."""
+        """Enter / Set Active — persist the active profile (fixes D5).
+
+        FIX-D18 (same bug class): ``set_setting`` returns a bool and the old
+        body discarded it, so an unwritable config dir produced a green
+        "Active profile: X" toast while nothing was written and the choice
+        silently reverted on restart. The failure is now reported.
+        """
         name = self._selected_profile_name()
         if name is None:
             self.app.notify("Select a profile first.", severity="warning")
             return
-        self._config.set_setting(ACTIVE_PROFILE_SETTING_KEY, name)
+        if not self._config.set_setting(ACTIVE_PROFILE_SETTING_KEY, name):
+            self.app.notify(
+                f"Could not save the active profile '{name}' — the settings "
+                "file is not writable. It will revert on restart.",
+                severity="error",
+            )
+            return
         self.app.notify(f"Active profile: {name}", severity="success")
         self._refresh_list()
 
@@ -254,11 +272,17 @@ class ProfilesScreen(BaseScreen):
         if threads > max_threads:
             return False, f"Threads cannot exceed available CPUs ({max_threads})."
 
-        batch_runs = self._get_int_input("input_batch_runs")
-        if batch_runs < 1:
-            return False, "Batch runs must be at least 1."
-        if batch_runs > 100:
-            return False, "Batch runs must not exceed 100."
+        # FIX-D16: ONE validator. This screen used to hand-roll its own bounds
+        # (``>= 1``) while ``core.validation`` required ``>= 2`` for the same
+        # field, and the Run screen prefills from a saved profile — so a profile
+        # this screen happily saved was rejected by the Run screen it feeds.
+        # Both screens now call ``Validation.validate_batch_runs``, whose floor
+        # and ceiling are documented constants there.
+        _, runs_err = _validation.validate_batch_runs(
+            self._get_input("input_batch_runs")
+        )
+        if runs_err:
+            return False, runs_err
 
         cooldown = self._get_int_input("input_cooldown")
         if cooldown < 0:

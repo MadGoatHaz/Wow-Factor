@@ -132,9 +132,32 @@ class TestValidationBatchRuns(unittest.TestCase):
         self.assertIsNone(err)
 
     def test_batch_runs_below_min(self):
-        value, err = self.v.validate_batch_runs("1")
+        # FIX-D16: the floor moved 2 -> 1. These tests pinned the OLD bound,
+        # which contradicted ui/screens/profiles.py (>= 1) for the same field
+        # and made the Run screen reject a value a saved profile supplied.
+        # The new bound is asserted here AND pinned against the constant, so a
+        # future edit to either side has to be deliberate.
+        value, err = self.v.validate_batch_runs("0")
         self.assertIsNone(value)
-        self.assertIn("at least 2", err)
+        self.assertIn("at least 1", err)
+
+    def test_batch_runs_one_is_valid(self):
+        """FIX-D16 regression: the Run screen's own SINGLE mode uses 1."""
+        value, err = self.v.validate_batch_runs("1")
+        self.assertEqual(value, 1)
+        self.assertIsNone(err)
+
+    def test_batch_runs_bounds_come_from_the_class_constants(self):
+        """One validator, one bound — both screens read these constants."""
+        from core.validation import Validation as V
+
+        lo, err = self.v.validate_batch_runs(str(V.BATCH_RUNS_MIN))
+        self.assertEqual(lo, V.BATCH_RUNS_MIN)
+        self.assertIsNone(err)
+        hi, err = self.v.validate_batch_runs(str(V.BATCH_RUNS_MAX))
+        self.assertEqual(hi, V.BATCH_RUNS_MAX)
+        self.assertIsNone(err)
+        self.assertEqual((V.BATCH_RUNS_MIN, V.BATCH_RUNS_MAX), (1, 100))
 
     def test_batch_runs_above_max(self):
         value, err = self.v.validate_batch_runs("101")
@@ -197,8 +220,13 @@ class TestModuleLevelValidation(unittest.TestCase):
         self.assertEqual(result, 10)
 
     def test_validate_batch_runs_raises_on_below_min(self):
+        # FIX-D16: floor is now 1, so "0" is the below-min case ("1" is valid).
         with self.assertRaises(BenchmarkInputError):
-            validate_batch_runs("1")
+            validate_batch_runs("0")
+
+    def test_validate_batch_runs_accepts_one(self):
+        """FIX-D16: the module-level helper agrees with the class method."""
+        self.assertEqual(validate_batch_runs("1"), 1)
 
     def test_validate_batch_runs_raises_on_above_max(self):
         with self.assertRaises(BenchmarkInputError):
@@ -228,8 +256,9 @@ class TestCombinedValidators(unittest.TestCase):
         self.assertEqual(result["threads"], 1)
 
     def test_validate_batch_inputs_raises_on_bad_runs(self):
+        # FIX-D16: floor is 1 now, so "0" is the bad-runs case.
         with self.assertRaises(BenchmarkInputError):
-            validate_batch_inputs("1", "15", "1")
+            validate_batch_inputs("0", "15", "1")
 
     def test_validate_batch_inputs_raises_on_bad_duration(self):
         with self.assertRaises(BenchmarkInputError):
