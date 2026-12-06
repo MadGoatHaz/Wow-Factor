@@ -167,4 +167,23 @@ class WowFactorTUI(App):
 
     def on_mount(self) -> None:
         self.navigation.initialize(self)
+        # F-4 (CLOSE-OUT): Textual auto-pushes a blank ``Screen(id="_default")``
+        # as screen_stack[0] (App.get_default_screen base impl, textual/app.py).
+        # This push_screen NESTS the menu on top of it -> stack == [blank, menu].
+        # The blank default is therefore a latent trap, NOT a user-visible
+        # defect, and it is PROVEN unreachable by user action
+        # (work/scratch/probe_f4_screen_stack.py):
+        #   * MainMenuScreen overrides b/escape -> quit_confirm and binds NO
+        #     go_back, so nothing pops the menu (quit exits the app);
+        #   * every child screen's go_back lands on the menu (which sits between
+        #     it and the blank default), never past it;
+        #   * ui/ has zero app.query_one calls, so the "query fails even when the
+        #     menu is active" half of F-4 has no caller either.
+        # The structural fixes were MEASURED and REJECTED, so the blank default
+        # stays by design: compose() yielding the menu NESTS it inside the blank
+        # default with zero layout space (QA-measured regression, reverted), and
+        # overriding get_default_screen() to return the menu DUPLICATES it
+        # (stack == [menu, menu], work/scratch/probe_f4_default_screen_fix.py).
+        # tests/test_closeout_fixes.py::TestF4BlankDefaultScreenUnreachable pins
+        # the unreachability so future code cannot silently expose the trap.
         self.push_screen("main_menu")

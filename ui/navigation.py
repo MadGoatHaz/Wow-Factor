@@ -69,6 +69,20 @@ class NavigationManager:
         self.app.push_screen(screen_instance)
 
     def go_back(self) -> None:
-        """Pop the current screen and return to the previous one."""
+        """Pop the current screen and return to the previous one.
+
+        F-4 (CLOSE-OUT) note: the screen stack is ``[blank_default, menu, ...]``
+        — Textual auto-pushes a blank ``Screen`` at index 0 and the menu is
+        pushed on top (see ui/app.py::on_mount). ``go_back`` is only ever
+        reachable from a CHILD screen (MainMenuScreen binds b/escape to
+        quit_confirm, not go_back), so a pop always lands on the menu, never on
+        the blank default. A programmatic ``go_back()`` while the MENU is active
+        would pop onto that blank default — no binding, button, or code path in
+        ui/ does this, and
+        tests/test_closeout_fixes.py::TestF4BlankDefaultScreenUnreachable pins
+        it. Do not "fix" this by popping past the menu; the blank default has no
+        clean removal in Textual 8.2.8 (compose() nests, get_default_screen()
+        duplicates — both measured regressions).
+        """
         if len(self.app.screen_stack) > 1:
             self.app.pop_screen()

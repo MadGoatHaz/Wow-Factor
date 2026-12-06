@@ -528,6 +528,19 @@ class BenchmarkScreen(BaseScreen):
         except (ValueError, TypeError):
             pass
         if duration > 0:
+            # F-6 (CLOSE-OUT, BY DESIGN — do not "fix"): the bar is clamped with
+            # min(elapsed, duration), and progress callbacks are driven by the
+            # workload's op-counting loop, so the LAST callback lands just short
+            # of the measured phase ending. The bar therefore asymptotes to
+            # ~97-99% from progress updates alone — it is never driven to exactly
+            # 100% by a callback. That is harmless BECAUSE every completion path
+            # (success / failed / interrupted, single AND batch) HIDES the bar at
+            # the top of its handler, before any branching — so the user sees the
+            # bar climb and then vanish behind the result panel, never a bar stuck
+            # short of 100%. Forcing a final 100% update here would be invisible
+            # (the bar is hidden microseconds later) and would add a code path for
+            # no user-visible gain. Verified at runtime by
+            # tests/test_closeout_fixes.py::TestF6ProgressBarHiddenOnCompletion.
             pb.update(total=duration, progress=min(message.elapsed_time, duration))
         pb.display = True
 
@@ -541,6 +554,10 @@ class BenchmarkScreen(BaseScreen):
         stop.disabled = True
         stop.display = False
         self.query_one("#back_to_main_menu", Button).disabled = False
+        # F-6 (BY DESIGN): hiding the bar FIRST — before the failed/interrupted/
+        # success branches below — is what makes the ~97-99% progress top-out
+        # harmless: every completion path removes the bar, so no stuck bar is
+        # ever observed. See the F-6 note in on_benchmark_progress.
         try:
             self.query_one("#benchmark_progress", ProgressBar).display = False
         except Exception:

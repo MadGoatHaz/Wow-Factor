@@ -18,7 +18,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from conftest import pause_until, pilot_app  # noqa: E402
+from conftest import pause_until, pilot_app, wowfactor_app  # noqa: E402
 from core.results import (  # noqa: E402
     IMPLAUSIBLE_OPS_PER_SECOND,
     best_per_cpu,
@@ -514,3 +514,219 @@ class TestRichIsPinned:
         declared = SpecifierSet(">=14.2,<16")
         installed = Version(version("rich"))
         assert installed in declared, installed
+
+
+# ===========================================================================
+# F-4 — the blank default Screen is a LATENT trap, PROVEN unreachable
+# ===========================================================================
+# Textual auto-pushes a blank ``Screen(id="_default")`` at screen_stack[0] and
+# ``WowFactorTUI.on_mount`` pushes the menu ON TOP of it (stack == [blank,
+# menu]). The two suggested structural fixes were MEASURED and REJECTED:
+#   * ``compose()`` yielding the menu NESTS it inside the blank default with
+#     zero layout space — QA-measured regression, reverted;
+#   * ``get_default_screen()`` returning the menu DUPLICATES it (stack ==
+#     [menu, menu]) — work/scratch/probe_f4_default_screen_fix.py.
+# So the blank default STAYS, and these tests pin the diagnosis
+# (work/scratch/probe_f4_screen_stack.py): NO user action can make it the
+# active screen. Corpus isolation: an empty tmp corpus keeps the menu's worker
+# fast and hermetic; nothing touches benchmark_results/.
+
+
+class TestF4BlankDefaultScreenUnreachable:
+    @pytest.fixture(autouse=True)
+    def _restore_nav_singleton(self):
+        """These are the suite's first tests to actually RUN the real
+        WowFactorTUI, whose ``on_mount`` calls ``navigation.initialize(self)``
+        and repoints the NavigationManager singleton's ``_app``. Snapshot and
+        restore it so later tests still see the session fixture's MockApp
+        (the same reset pattern tests/test_navigation.py uses)."""
+        from ui.navigation import NavigationManager
+
+        saved_instance = NavigationManager._instance
+        saved_app = NavigationManager._app
+        yield
+        NavigationManager._instance = saved_instance
+        NavigationManager._app = saved_app
+
+    def _boot(self, tmp_path, monkeypatch):
+        """The REAL WowFactorTUI on an EMPTY tmp corpus (fast menu worker)."""
+        _write_corpus(tmp_path, monkeypatch, [])
+        return wowfactor_app()
+
+    async def test_stack_is_blank_default_under_the_menu(
+        self, tmp_path, monkeypatch
+    ):
+        """F-4's premise, stated precisely: the blank default really is there."""
+        app = self._boot(tmp_path, monkeypatch)
+        async with pilot_app(app=app) as pilot:
+            await pilot.pause()
+            stack = app.screen_stack
+            assert len(stack) == 2, [type(s).__name__ for s in stack]
+            blank, menu = stack
+            # stack[0] is Textual's blank auto-pushed default ...
+            assert type(blank).__name__ == "Screen"
+            assert len(list(blank.query_children())) == 0
+            # ... and the menu is pushed on TOP of it (not a replacement).
+            assert type(menu).__name__ == "MainMenuScreen"
+
+    def test_menu_binds_no_go_back(self):
+        """The load-bearing fact: the menu has NO back action to pop onto blank."""
+        from ui.screens.main_menu import MainMenuScreen
+
+        actions = {entry[1] for entry in MainMenuScreen.BINDINGS}
+        assert "go_back" not in actions
+        mapping = {entry[0]: entry[1] for entry in MainMenuScreen.BINDINGS}
+        # Both "back-ish" keys are remapped to the quit confirm, never "back".
+        assert mapping["b"] == "quit_confirm"
+        assert mapping["escape"] == "quit_confirm"
+
+    async def test_back_key_opens_quit_modal_never_the_blank(
+        self, tmp_path, monkeypatch
+    ):
+        """Behavioural proof: escape -> quit ConfirmModal, not the blank."""
+        app = self._boot(tmp_path, monkeypatch)
+        async with pilot_app(app=app) as pilot:
+            await pilot.pause()
+            blank = app.screen_stack[0]
+            await pilot.press("escape")
+            await pilot.pause()
+            assert type(app.screen).__name__ == "ConfirmModal"
+            assert app.screen is not blank
+            # Cancel (the modal binds escape -> cancel) and return to the menu.
+            await pilot.press("escape")
+            await pilot.pause()
+            assert type(app.screen).__name__ == "MainMenuScreen"
+            assert app.screen is not blank
+            assert pilot.app._exception is None
+
+    async def test_child_screen_go_back_lands_on_the_menu_not_blank(
+        self, tmp_path, monkeypatch
+    ):
+        """A child's go_back pops to the MENU (stack[1]), never past it."""
+        app = self._boot(tmp_path, monkeypatch)
+        async with pilot_app(app=app) as pilot:
+            await pilot.pause()
+            blank = app.screen_stack[0]
+            app.navigation.navigate_to("run")
+            await pilot.pause()
+            await pilot.pause()
+            assert type(app.screen).__name__ == "BenchmarkScreen"
+            app.navigation.go_back()
+            await pilot.pause()
+            assert type(app.screen).__name__ == "MainMenuScreen"
+            assert app.screen is not blank
+            assert pilot.app._exception is None
+
+
+# ===========================================================================
+# F-6 — the progress bar's ~97-99% top-out is BY DESIGN (hidden on completion)
+# ===========================================================================
+# Progress callbacks are driven by the workload's op-counting loop, so the last
+# one lands just short of the measured phase ending and the bar asymptotes to
+# ~97-99% from updates alone — it is never driven to exactly 100% by a
+# callback. That is harmless because EVERY completion path (success / failed /
+# interrupted) hides the bar at the TOP of its handler, before any branching,
+# so the user sees the bar climb and then vanish behind the result panel — never
+# a bar stuck short of 100%. Forcing a final 100% update would be invisible (the
+# bar is hidden microseconds later) and adds a code path for no user gain.
+# Verified at runtime below against the REAL BenchmarkScreen handler.
+
+
+class TestF6ProgressBarHiddenOnCompletion:
+    def _shown_bar(self, screen):
+        """Put the bar in its worst-case state: visible, ~98% full."""
+        pb = screen.query_one("#benchmark_progress")
+        pb.display = True
+        pb.update(total=100, progress=98)
+        return pb
+
+    async def test_bar_hidden_after_success_completion(self, tmp_path, monkeypatch):
+        from ui.screens.benchmark import BenchmarkScreen
+
+        rec = make_result_dict(
+            processor_model="AMD Ryzen 5 5500", platform="linux",
+            ops_per_second=1_570_000.0, duration_seconds=5.0,
+            timestamp="2026-01-01 10:00:00",
+            file_path="benchmark_results/v1.json",
+        )
+        _write_corpus(tmp_path, monkeypatch, [rec])
+        async with pilot_app(screen=BenchmarkScreen()) as pilot:
+            screen = pilot.app.screen
+            await pilot.pause()
+            pb = self._shown_bar(screen)
+            message = type("Msg", (), {
+                "result_data": rec, "interrupted": False, "failed": False,
+            })()
+            screen.on_benchmark_completion(message)
+            for _ in range(10):
+                await pilot.pause()
+            assert pb.display is False, "success path must hide the bar"
+            assert pilot.app._exception is None
+
+    async def test_bar_hidden_after_failed_completion(self, tmp_path, monkeypatch):
+        from ui.screens.benchmark import BenchmarkScreen
+
+        _write_corpus(tmp_path, monkeypatch, [])
+        async with pilot_app(screen=BenchmarkScreen()) as pilot:
+            screen = pilot.app.screen
+            await pilot.pause()
+            pb = self._shown_bar(screen)
+            message = type("Msg", (), {
+                "result_data": {"message": "workload exploded"},
+                "interrupted": False, "failed": True,
+            })()
+            screen.on_benchmark_completion(message)
+            for _ in range(10):
+                await pilot.pause()
+            assert pb.display is False, "failed path must hide the bar"
+            assert pilot.app._exception is None
+
+    async def test_bar_hidden_after_interrupted_completion(
+        self, tmp_path, monkeypatch
+    ):
+        from ui.screens.benchmark import BenchmarkScreen
+
+        _write_corpus(tmp_path, monkeypatch, [])
+        async with pilot_app(screen=BenchmarkScreen()) as pilot:
+            screen = pilot.app.screen
+            await pilot.pause()
+            pb = self._shown_bar(screen)
+            message = type("Msg", (), {
+                "result_data": {}, "interrupted": True, "failed": False,
+            })()
+            screen.on_benchmark_completion(message)
+            for _ in range(10):
+                await pilot.pause()
+            assert pb.display is False, "interrupted path must hide the bar"
+            assert pilot.app._exception is None
+
+    async def test_progress_callback_asymptotes_below_100(self, tmp_path, monkeypatch):
+        """The REAL handler clamps to min(elapsed, duration): a live callback at
+        elapsed < duration yields < 100% — the ~97-99% top-out mechanism that
+        makes hiding-on-completion (the tests above) the whole of F-6."""
+        from ui.messages import BenchmarkProgress
+        from ui.screens.benchmark import BenchmarkScreen
+
+        _write_corpus(tmp_path, monkeypatch, [])
+        async with pilot_app(screen=BenchmarkScreen()) as pilot:
+            screen = pilot.app.screen
+            await pilot.pause()
+            # A 10 s requested run; the last live callback lands at 9.8 s.
+            screen.query_one("#duration_input").value = "10"
+            pb = screen.query_one("#benchmark_progress")
+            pb.display = True
+            pb.update(total=10, progress=0)
+            screen.on_benchmark_progress(
+                BenchmarkProgress(
+                    total_ops=15_700_000,
+                    ops_per_second=1_570_000.0,
+                    elapsed_time=9.8,
+                )
+            )
+            for _ in range(5):
+                await pilot.pause()
+            # 98%, NOT 100%: a progress callback never drives the bar to exactly
+            # full. Only completion ends the bar — and completion hides it.
+            assert pb.progress == 9.8
+            assert pb.progress < pb.total
+            assert pilot.app._exception is None

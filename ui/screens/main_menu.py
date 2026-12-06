@@ -53,6 +53,13 @@ class MainMenuScreen(BaseScreen):
     #: so there is no "back" — the inherited ``b``→go_back binding is replaced
     #: (same-key subclass override, runtime-verified) to keep the footer
     #: honest about what the keys do.
+    #:
+    #: F-4 (CLOSE-OUT): this override is ALSO the load-bearing reason Textual's
+    #: auto-pushed blank default screen (screen_stack[0], under the menu) is
+    #: unreachable by user action — with no go_back binding here, nothing pops
+    #: the menu onto the blank default. Do not add a go_back binding to this
+    #: screen without re-running
+    #: tests/test_closeout_fixes.py::TestF4BlankDefaultScreenUnreachable.
     BINDINGS = [
         ("ctrl+q", "quit_app", "Quit"),
         ("b", "quit_confirm", "Exit"),

@@ -1,6 +1,16 @@
 # Benchmark results
 benchmark_results/
 
+# Agent scratchpad / coordination bus (CLOSE-OUT .gitignore hygiene):
+# work/DEV_LOG.md (lease board), work/plans/, work/scratch/ (probe logs,
+# manifests, reviewer reports), work/docs/. Coordination artifacts — never
+# committed. (work/ was untracked-but-NOT-ignored before this line.)
+work/
+
+# Rust port (CLOSE-OUT .gitignore hygiene): untracked, out of revamp scope per
+# work/plans/PLAN.md. (rust/ was untracked-but-NOT-ignored before this line.)
+rust/
+
 # Python
 __pycache__/
 *.pyc
