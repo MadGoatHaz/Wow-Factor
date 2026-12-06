@@ -25,7 +25,7 @@ from textual.widgets import TabbedContent as TC
 from textual.widgets import TabPane
 from textual_plotext import PlotextPlot
 
-from conftest import pause_until, pilot_app
+from conftest import bare_app, pause_until, pilot_app
 from factories import make_result_dict
 from ui.screens.analytics import InsightsScreen
 
@@ -287,3 +287,186 @@ class TestReliabilityAndScaling:
             assert improvements["Apple M2 Pro"] == "▲ +1.0%"      # 990k→1M
             # Intel has a single run -> no improvement row (first==last skipped).
             assert "Intel Core i9-13900K" not in improvements
+
+# ---------------------------------------------------------------------------
+# CLOSE-OUT §3.4 — the fatal Insights -> Trend DuplicateIds crash
+# ---------------------------------------------------------------------------
+# The close-out review reproduced a HARD crash: opening Insights and switching
+# to the Trend tab raised ``DuplicateIds`` on ``--content-tab-trend-cpu-*``,
+# which Textual routes to ``App._handle_exception`` — "always results in the
+# app exiting" — setting ``_return_code = 1``.
+#
+# Root cause (runtime-proven, work/scratch/probe_pane_lifecycle.py):
+# ``TabbedContent.remove_pane()`` returns an ``AwaitComplete`` whose removal is
+# DEFERRED, while ``add_pane()`` registers its auto-generated
+# ``ContentTab('--content-tab-<pane_id>')`` SYNCHRONOUSLY. ``_render_trends()``
+# ran at load AND again on every Trend-tab activation, removing every dynamic
+# pane and re-adding it under the SAME ids in one synchronous pass — so the
+# previous generation's ContentTab was still mounted when the new one
+# registered.
+#
+# These tests are deliberately RE-COMPOSITION tests. A test that visits the
+# Trend tab once cannot catch this class of bug: the first render always
+# succeeds because there is nothing to collide with yet.
+
+
+def _trend_pane_ids(screen) -> list[str]:
+    """Every dynamic per-CPU trend pane id currently mounted."""
+    trend_tabs = screen.query_one("#trend_tabs", TC)
+    return sorted(
+        pane.id
+        for pane in trend_tabs.walk_children(TabPane)
+        if pane.id and pane.id != "trend-all"
+    )
+
+
+class TestTrendTabRecomposition:
+    """The crash path: repeated Trend activation + re-composition."""
+
+    async def test_repeated_trend_activation_never_raises_duplicate_ids(
+        self, nested_results_corpus
+    ):
+        """Switching to the Trend tab over and over must not crash.
+
+        Interleaves Distribution / Stats between activations so the render is
+        driven through the REAL ``TabActivated`` handler, not a direct call.
+        """
+        async with pilot_app(screen=InsightsScreen()) as pilot:
+            screen = pilot.app.screen
+            await _loaded(pilot, screen)
+
+            for cycle in range(1, 7):
+                # Leave the Trend tab, then come back — the exact user gesture
+                # that killed the app.
+                screen.action_tab_distribution()
+                await pilot.pause()
+                screen.action_tab_stats()
+                await pilot.pause()
+                screen.action_tab_trend()
+                await pilot.pause()
+                await pilot.pause()
+
+                assert pilot.app._exception is None, (
+                    f"cycle {cycle}: Trend re-activation crashed the app: "
+                    f"{type(pilot.app._exception).__name__}: "
+                    f"{pilot.app._exception}"
+                )
+                ids = _trend_pane_ids(screen)
+                assert len(ids) == len(set(ids)), f"duplicate pane ids: {ids}"
+                assert len(ids) == 3, f"expected 3 per-CPU panes, got {ids}"
+
+    async def test_trend_tab_survives_screen_recomposition(
+        self, nested_results_corpus
+    ):
+        """A FRESH InsightsScreen (re-composition) still renders Trend cleanly.
+
+        Each push_screen builds a new screen instance with a new DOM, which is
+        what navigating away and back does. The old code collided here too,
+        because the load-time render and the first tab activation shared ids.
+        """
+        app = bare_app()
+        async with pilot_app(app=app) as pilot:
+            for trip in range(1, 4):
+                screen = InsightsScreen()
+                pilot.app.push_screen(screen)
+                await _loaded(pilot, screen)
+                screen.action_tab_trend()
+                await pilot.pause()
+                await pilot.pause()
+
+                assert pilot.app._exception is None, (
+                    f"trip {trip}: re-composed Insights crashed on Trend: "
+                    f"{type(pilot.app._exception).__name__}: "
+                    f"{pilot.app._exception}"
+                )
+                assert len(_trend_pane_ids(screen)) == 3
+
+    async def test_trend_pane_ids_are_stable_across_rerenders(
+        self, nested_results_corpus
+    ):
+        """Reuse-in-place: the id SET is identical before and after re-render.
+
+        Proves the fix reuses mounted panes instead of churning them, so a
+        steady-state re-render performs zero pane mutation.
+        """
+        async with pilot_app(screen=InsightsScreen()) as pilot:
+            screen = pilot.app.screen
+            await _loaded(pilot, screen)
+            before = _trend_pane_ids(screen)
+
+            for _ in range(4):
+                screen._render_trends()
+                await pilot.pause()
+
+            assert _trend_pane_ids(screen) == before
+            assert pilot.app._exception is None
+
+    async def test_vanished_cpu_pane_is_removed_not_leaked(
+        self, nested_results_corpus, monkeypatch
+    ):
+        """A CPU that disappears loses its pane; no duplicate, no leak."""
+        async with pilot_app(screen=InsightsScreen()) as pilot:
+            screen = pilot.app.screen
+            await _loaded(pilot, screen)
+            assert len(_trend_pane_ids(screen)) == 3
+
+            # Drop one CPU from the loaded results, then re-render.
+            keep = sorted({r.cpu_model for r in screen._results})[:2]
+            screen._results = [
+                r for r in screen._results if r.cpu_model in keep
+            ]
+            screen._render_trends()
+            await pilot.pause()
+            await pilot.pause()
+
+            ids = _trend_pane_ids(screen)
+            assert len(ids) == 2, f"vanished CPU pane leaked: {ids}"
+            assert len(ids) == len(set(ids))
+            assert pilot.app._exception is None
+
+
+class TestTrendPaneIdUniqueness:
+    """The id space itself must be collision-proof (lossy sanitizer guard)."""
+
+    def test_sanitizer_collisions_get_distinct_slugs(self):
+        """``_safe_css_id`` is lossy; ``_unique_cpu_slugs`` must not collapse.
+
+        ``"AMD Ryzen 5 5500"`` and ``"AMD.Ryzen.5.5500"`` both sanitize to
+        ``AMD_Ryzen_5_5500``. Two distinct machines sharing an id would raise
+        the same fatal ``DuplicateIds`` on the second ``add_pane``.
+        """
+        from ui.screens.analytics import _unique_cpu_slugs
+
+        colliders = [
+            "AMD Ryzen 5 5500",
+            "AMD.Ryzen.5.5500",
+            "AMD/Ryzen/5/5500",
+            "AMD Ryzen 7 5800U",
+        ]
+        slugs = _unique_cpu_slugs(colliders)
+        assert len(set(slugs.values())) == len(colliders), (
+            f"slug collision unresolved: {slugs}"
+        )
+        # Deterministic: same input order -> same ids (ids must be stable
+        # across re-renders, or reuse-in-place breaks).
+        assert slugs == _unique_cpu_slugs(colliders)
+
+    def test_blank_and_punctuated_cpu_names_stay_distinct(self):
+        from ui.screens.analytics import _unique_cpu_slugs
+
+        names = ["", "a b", "a-b", "a?b", "1st Gen"]
+        slugs = _unique_cpu_slugs(names)
+        assert len(set(slugs.values())) == len(names), slugs
+
+    async def test_real_corpus_trend_render_is_clean(self, nested_results_corpus):
+        """End-to-end on the shared corpus: load + Trend + re-render."""
+        async with pilot_app(screen=InsightsScreen()) as pilot:
+            screen = pilot.app.screen
+            await _loaded(pilot, screen)
+            screen.action_tab_trend()
+            await pilot.pause()
+            screen._render_trends()
+            await pilot.pause()
+            assert pilot.app._exception is None
+            ids = _trend_pane_ids(screen)
+            assert ids and len(ids) == len(set(ids))

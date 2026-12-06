@@ -130,6 +130,33 @@ def _safe_css_id(name: str) -> str:
     return sanitized or "unnamed"
 
 
+def _unique_cpu_slugs(cpu_models: List[str]) -> Dict[str, str]:
+    """Map each CPU model to a CSS-id-safe slug, disambiguating collisions.
+
+    ``_safe_css_id`` is LOSSY: ``"AMD Ryzen 5 5500"`` and ``"AMD-Ryzen-5-5500"``
+    both sanitize to ``AMD_Ryzen_5_5500``. Two distinct machines collapsing onto
+    one slug would raise ``DuplicateIds`` on the second ``add_pane`` — the exact
+    fatal class fixed in :meth:`InsightsScreen._render_trends`. A colliding slug
+    gets a stable ``__2`` / ``__3`` suffix in first-seen order, so every CPU
+    always owns a distinct id.
+
+    Verified against the shipped corpus (7 distinct models, 0 collisions), so
+    the suffix is a guard for future data, not a change to today's ids.
+    """
+    slugs: Dict[str, str] = {}
+    taken: set[str] = set()
+    for cpu in cpu_models:
+        base = _safe_css_id(cpu)
+        candidate = base
+        suffix = 2
+        while candidate in taken:
+            candidate = f"{base}__{suffix}"
+            suffix += 1
+        taken.add(candidate)
+        slugs[cpu] = candidate
+    return slugs
+
+
 class InsightsScreen(BaseScreen):
     """Distribution | Trend | Stats — one screen, ID'd tabs, typed data."""
 
@@ -341,19 +368,26 @@ class InsightsScreen(BaseScreen):
         R-18: each chart draws ONE series PER SCHEMA VERSION (color-coded), so
         a v1->v2 transition appears as two lines at different levels with a
         legend — never as a sudden 1x-6x "improvement" on a single line.
+
+        FIX (close-out §3.4, fatal ``DuplicateIds``): this method runs at LOAD
+        (``_render_loaded``) AND again on every Trend-tab activation, so it
+        must be safely re-entrant. ``TabbedContent.remove_pane()`` returns an
+        ``AwaitComplete`` whose removal is DEFERRED, while ``add_pane()``
+        registers its auto-generated ``ContentTab('--content-tab-<pane_id>')``
+        SYNCHRONOUSLY. The old code removed every dynamic pane and re-added
+        them under the SAME ids in one synchronous pass, so the previous
+        generation's ``ContentTab`` was still in the DOM when the new one
+        registered -> ``DuplicateIds`` -> ``App._handle_exception`` -> the app
+        exits with ``_return_code = 1``. Two things fix it:
+
+        * a pane whose id is already mounted is REUSED and only its plot is
+          redrawn, so a steady-state re-render performs ZERO pane mutation;
+        * the id space is collision-proof (see :func:`_unique_cpu_slugs`), and
+          genuinely-vanished panes are removed by id.
         """
         by_cpu: Dict[str, List[BenchmarkResult]] = group_by_cpu(self._results)
         for cpu_model in by_cpu:
             by_cpu[cpu_model].sort(key=lambda r: r.when)
-
-        # (Re)build the nested trend tabs: drop dynamic panes, re-add fresh.
-        trend_tabs = self.query_one("#trend_tabs", TabbedContent)
-        for pane_id in [
-            child.id
-            for child in trend_tabs.walk_children(TabPane)
-            if child.id and child.id != "trend-all"
-        ]:
-            trend_tabs.remove_pane(pane_id)
 
         versions_present = _versions_present(self._results)
         mixed = len(versions_present) > 1
@@ -392,14 +426,36 @@ class InsightsScreen(BaseScreen):
             all_plot.plt.title("No Data Available")
         all_plot.refresh()
 
-        # One pane per CPU (skipping empty groups), each with a real id.
-        for cpu_model, cpu_results in by_cpu.items():
-            if not cpu_results:
-                continue
-            pane_id = f"trend-cpu-{_safe_css_id(cpu_model)}"
-            plot_id = f"trend-plot-{_safe_css_id(cpu_model)}"
-            plot = PlotextPlot(id=plot_id)
-            plot.plt.clear_data()
+        # ---- per-CPU panes: REUSE mounted panes, never remove-then-re-add --
+        trend_tabs = self.query_one("#trend_tabs", TabbedContent)
+        mounted = {
+            pane.id
+            for pane in trend_tabs.walk_children(TabPane)
+            if pane.id and pane.id != "trend-all"
+        }
+        cpu_models = [c for c, rows in by_cpu.items() if rows]
+        slugs = _unique_cpu_slugs(cpu_models)
+
+        # Genuinely-vanished CPUs only. A live id is NEVER in this set, so no
+        # removal can collide with a registration made below.
+        stale = mounted - {f"trend-cpu-{slug}" for slug in slugs.values()}
+        for pane_id in sorted(stale):
+            trend_tabs.remove_pane(pane_id)
+
+        for cpu_model in cpu_models:
+            slug = slugs[cpu_model]
+            pane_id = f"trend-cpu-{slug}"
+            plot_id = f"trend-plot-{slug}"
+            cpu_results = by_cpu[cpu_model]
+
+            if pane_id in mounted:
+                # Re-render in place: the pane and its plot already exist.
+                plot = self.query_one(f"#{plot_id}", PlotextPlot)
+                plot.plt.clear_data()
+            else:
+                plot = PlotextPlot(id=plot_id)
+                plot.plt.clear_data()
+
             cpu_versions = _versions_present(cpu_results)
             for version in cpu_versions:
                 version_results = [
@@ -417,7 +473,9 @@ class InsightsScreen(BaseScreen):
             plot.plt.title(title)
             plot.plt.xlabel("Timestamp")
             plot.plt.ylabel("Score (Ops/Second)")
-            trend_tabs.add_pane(TabPane(cpu_model[:50], plot, id=pane_id))
+
+            if pane_id not in mounted:
+                trend_tabs.add_pane(TabPane(cpu_model[:50], plot, id=pane_id))
         trend_tabs.refresh()
 
     # --------------------------------------------------------------- STATS
