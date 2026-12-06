@@ -275,8 +275,21 @@ class AnalyticsScreen(BaseScreen):
     def on_data_load_error(self, message: DataLoadError) -> None:
          self.navigation.notify("Error loading analytics data. Please try again.", type="error")
 
-    def on_tabbed_content_tab_changed(self, event: TabbedContent.TabChanged) -> None:
-        """Handle tab change to render appropriate plots."""
+    def on_tabbed_content_tab_changed(self, event: TabbedContent.TabActivated) -> None:
+        """Handle tab change to render appropriate plots.
+
+        NOTE (R-01): the annotation referenced ``TabbedContent.TabChanged``, which
+        does not exist in Textual 8.2.8 — the real message is ``TabActivated``.
+        Because annotations are evaluated eagerly at class-body time on CPython
+        < 3.14, that typo raised ``AttributeError`` at *import* and made
+        ``ui.screens.analytics`` unimportable, so the whole app could not start on
+        the Python versions ``pyproject.toml`` declares. Only the annotation is
+        corrected here; the method name is left untouched so runtime behaviour is
+        unchanged. The name itself is wrong for Textual's dispatch convention
+        (``TabActivated`` maps to ``on_tabbed_content_tab_activated``), which means
+        this handler never fires — that dead-handler defect is tracked for R-08,
+        which rewrites this screen.
+        """
         selected_tab = event.tab.id if hasattr(event.tab, 'id') else str(event.tab)
         
         # Render scatter plots when Correlations tab is selected

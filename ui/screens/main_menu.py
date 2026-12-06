@@ -1,3 +1,4 @@
+from textual.app import ComposeResult
 from textual.widgets import Button, Footer, Static
 from textual.containers import Container
 

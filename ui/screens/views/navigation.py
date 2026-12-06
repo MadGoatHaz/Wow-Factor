@@ -2,6 +2,7 @@
 # Handles pagination, search, and filter UI for full benchmark score lists.
 # Provides navigation helpers, pagination calculation, and search filtering.
 
+from textual.app import ComposeResult
 from textual.widgets import (
     Static,
     Input,

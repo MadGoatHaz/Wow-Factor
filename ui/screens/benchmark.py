@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import multiprocessing
+from textual.app import ComposeResult
 from textual.widgets import Button, Static, Input, ProgressBar, DataTable, Footer
 from textual.containers import Container, VerticalScroll, Horizontal
 from textual.worker import WorkerCancelled

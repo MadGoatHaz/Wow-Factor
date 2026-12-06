@@ -3,7 +3,15 @@
 import datetime
 import logging
 import os
-from typing import List, Dict
+from typing import TYPE_CHECKING, List, Dict
+
+if TYPE_CHECKING:
+    # Annotation-only import. `core.config` builds a `ConfigManager()` singleton at
+    # module scope (it makedirs + reads JSON), so importing it here for real would
+    # add import-time side effects to `import ui.app`. A guarded forward reference
+    # keeps the `config: "ConfigManager | None"` annotation resolvable for type
+    # checkers without changing runtime behaviour.
+    from core.config import ConfigManager
 
 import textual
 from textual.app import App, ComposeResult
