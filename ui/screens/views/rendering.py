@@ -15,7 +15,7 @@ from textual.widgets import (
 from textual.containers import Container, Horizontal
 from typing import TYPE_CHECKING
 
-from ui.shared import RETRO_GRADIENT_COLORS, colorize_text_gradient, WowFactorHeader
+from ui.shared import app_gradient_ramp, colorize_text_gradient, theme_token, WowFactorHeader
 
 # Import layout optimization utilities for efficient column width calculation
 from ui.layout_utils import LayoutOptimizer
@@ -62,7 +62,7 @@ class ViewBestScoresScreen(BaseScreen):
     def compose(self) -> ComposeResult:
         with Container(classes="screen-container"):
             yield WowFactorHeader(id="app-header")
-            yield Static(colorize_text_gradient("BEST SCORES PER MACHINE", RETRO_GRADIENT_COLORS), classes="title")
+            yield Static(colorize_text_gradient("BEST SCORES PER MACHINE", app_gradient_ramp(self.app)), classes="title")
             yield Static("Search:", id="search_label", classes="form-label")
             yield Input(placeholder="Search CPU model, platform, or timestamp...", id="search_input", classes="search-input form-input")
             yield Static("Loading best scores...", id="loading_display")
@@ -106,8 +106,9 @@ class ViewBestScoresScreen(BaseScreen):
         GLYPH + ordinal text. The old ``table.add_row(..., style=style)`` call
         raised ``TypeError`` — ``DataTable.add_row`` has no ``style``
         parameter — which crashed this screen during row rendering with any
-        real data, so Best Scores never opened at all. Color styling for the
-        medals arrives with the R-14 ``color-rank-*`` tokens.
+        real data, so Best Scores never opened at all. R-14: medal color now
+        arrives as the ``color-rank-*`` token resolved from the active theme
+        (glyph + ordinal text remain the primary signal).
 
         Uses single-pass O(n) column width optimization via LayoutOptimizer.
         Stores the unfiltered dataset in original_all_scores for search filtering.
@@ -138,8 +139,16 @@ class ViewBestScoresScreen(BaseScreen):
         sorted_scores = sorted(scores, key=lambda r: r.ops_per_second, reverse=True)
 
         for rank, result in enumerate(sorted_scores, start=1):
+            rank_label = RANK_LABELS.get(rank, str(rank))
+            if rank in (1, 2, 3):
+                # R-14: the color-rank-* token resolved from the ACTIVE theme
+                # (markup cannot resolve $names at runtime — verified). The
+                # ordinal text + ▮ glyph stay the primary signal: the color is
+                # the redundant channel, never the only one (PLAN §2.6).
+                rank_hex = theme_token(self.app, f"color-rank-{rank}")
+                rank_label = f"[{rank_hex}]{rank_label}[/{rank_hex}]"
             row_data = [
-                RANK_LABELS.get(rank, str(rank)),
+                rank_label,
                 result.cpu_model or "Unknown",
                 result.platform or "Unknown",
                 str(result.num_threads),

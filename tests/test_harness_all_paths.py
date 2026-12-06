@@ -1054,8 +1054,11 @@ class TestSharedComponents:
         assert header is not None
 
     def test_colorize_text_gradient(self):
-        from ui.shared import colorize_text_gradient, RETRO_GRADIENT_COLORS
-        result = colorize_text_gradient("Test", RETRO_GRADIENT_COLORS)
+        from ui.shared import colorize_text_gradient, gradient_ramp
+        from ui.theme import ARCADE_THEME_VARIABLES
+        result = colorize_text_gradient(
+            "Test", gradient_ramp(ARCADE_THEME_VARIABLES)
+        )
         assert isinstance(result, str)
         assert len(result) > 0
 

@@ -354,21 +354,33 @@ class TestSharedComponents:
         assert hasattr(header, 'update_title')
         assert hasattr(header, '_render_header')
 
-    def test_retro_gradient_colors(self):
-        from ui.shared import RETRO_GRADIENT_COLORS
-        assert isinstance(RETRO_GRADIENT_COLORS, list)
-        assert len(RETRO_GRADIENT_COLORS) > 0
+    def test_gradient_ramp_is_theme_derived(self):
+        """R-14: the header ramp resolves from theme variables, not a
+        module-level classic-hex constant (audit DESIGN_SYSTEM item 6)."""
+        from ui.shared import GRADIENT_TOKEN_ORDER, gradient_ramp
+        from ui.theme import ARCADE_THEME_VARIABLES, CLASSIC_THEME_VARIABLES
+        arcade = gradient_ramp(ARCADE_THEME_VARIABLES)
+        classic = gradient_ramp(CLASSIC_THEME_VARIABLES)
+        assert len(arcade) == len(GRADIENT_TOKEN_ORDER)
+        assert arcade != classic  # the header differs per theme
+        assert all(v.startswith("#") for v in arcade)
 
     def test_colorize_text_gradient_basic(self):
-        from ui.shared import colorize_text_gradient, RETRO_GRADIENT_COLORS
-        result = colorize_text_gradient("test", RETRO_GRADIENT_COLORS)
+        from ui.shared import colorize_text_gradient, gradient_ramp
+        from ui.theme import ARCADE_THEME_VARIABLES
+        result = colorize_text_gradient(
+            "test", gradient_ramp(ARCADE_THEME_VARIABLES)
+        )
         assert isinstance(result, str)
         # Should contain color markup
         assert "[#" in result
 
     def test_colorize_text_gradient_empty_text(self):
-        from ui.shared import colorize_text_gradient, RETRO_GRADIENT_COLORS
-        result = colorize_text_gradient("", RETRO_GRADIENT_COLORS)
+        from ui.shared import colorize_text_gradient, gradient_ramp
+        from ui.theme import ARCADE_THEME_VARIABLES
+        result = colorize_text_gradient(
+            "", gradient_ramp(ARCADE_THEME_VARIABLES)
+        )
         assert result == ""
 
     def test_colorize_text_gradient_empty_colors(self):
@@ -423,37 +435,11 @@ class TestThemeSystem:
         assert isinstance(css, str)
         assert "rgb" in css
 
-    def test_spacing_scale_exists(self):
-        from ui.theme import SpacingScale
-        assert hasattr(SpacingScale, 'SPACING_XS')
-        assert hasattr(SpacingScale, 'SPACING_SM')
-        assert hasattr(SpacingScale, 'SPACING_MD')
-        assert hasattr(SpacingScale, 'SPACING_LG')
-        assert hasattr(SpacingScale, 'SPACING_XL')
-        assert hasattr(SpacingScale, 'SPACING_2XL')
-
-    def test_spacing_scale_values(self):
-        from ui.theme import SpacingScale
-        assert SpacingScale.SPACING_XS == 1
-        assert SpacingScale.SPACING_SM == 2
-        assert SpacingScale.SPACING_2XL == 32
-
-    def test_spacing_scale_get_method(self):
-        from ui.theme import SpacingScale
-        assert SpacingScale.get('SPACING_SM') == 2
-
-    def test_typography_exists(self):
-        from ui.theme import Typography
-        assert hasattr(Typography, 'TEXT_XS')
-        assert hasattr(Typography, 'TEXT_SM')
-        assert hasattr(Typography, 'TEXT_2XL')
-        assert hasattr(Typography, 'FONT_BOLD')
-
-    def test_typography_values(self):
-        from ui.theme import Typography
-        assert Typography.TEXT_XS == 12
-        assert Typography.TEXT_2XL == 24
-        assert Typography.FONT_BOLD == 700
+    # R-14 (plan §8.1 anti-pattern #2): the five hasattr-on-dead-code tests
+    # for SpacingScale/Typography are DELETED. Those classes were never
+    # imported by any module; the scale they faked now exists as real tokens
+    # (space-1..space-6, font-weight-emphasis), asserted in
+    # tests/test_design_system.py::TestDesignSystemTokens.
 
 
 # ============================================================================

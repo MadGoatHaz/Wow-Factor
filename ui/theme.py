@@ -18,6 +18,21 @@ against Textual 8.2.8 in this repo's venv):
 - Tokens named ``text-primary``/``text-secondary``/``text-muted`` collide
   with Textual ColorSystem variables, so every theme defines them
   explicitly in ``variables`` (theme variables win over the color system).
+
+R-14 design-system layer (work/plans/UI_REVAMP.md §2):
+- Delta/rank tokens (``color-delta-*``, ``color-rank-*``) are the *redundant*
+  channel only: every consumer pairs them with ▲/▼/─ or 1ST/2ND/3RD ▮ glyphs
+  so meaning is never color-only (PLAN §2.6).
+- ``space-*`` and ``font-weight-emphasis`` are structural (theme-invariant)
+  palette fields; they wire the spacing/typography scale that the deleted
+  ``SpacingScale``/``Typography`` classes used to fake (C5: delete-or-wire).
+- ``bg-input`` fills Input/Select controls; ``color-scanline`` is the CRT
+  overlay row tint (reserved for the CRT-overlay chunk; alpha via
+  ``text-alpha``) — a token, not a CSS class.
+- WCAG contract: text-grade tokens meet AA (>= 4.5:1) on ``bg-dark`` and
+  ``bg-card`` in every theme; the ``high-contrast`` theme is the AAA option
+  (>= 7:1). Neon accents are border/large-text grade only. Ratios are
+  asserted from these constants by tests/test_design_system.py, never by eye.
 """
 
 from dataclasses import dataclass
@@ -47,8 +62,13 @@ class ColorPalette:
     # Semantic Colors (Status Indicators)
     SUCCESS_GREEN: str = "#22c55e"     # Green-500
     WARNING_YELLOW: str = "#eab308"    # Yellow-500
-    ERROR_RED: str = "#ef4444"         # Red-500
-    INFO_BLUE: str = "#3b82f6"         # Blue-500
+    # R-14 deviation from the historical value (#ef4444, Red-500): measured
+    # 3.9:1 on BG_CARD — below WCAG AA for normal-size text. Rose-400 measures
+    # 5.4:1 on BG_CARD and 6.8:1 on BG_DARK (asserted in test_design_system).
+    ERROR_RED: str = "#fb7185"         # Rose-400
+    # R-14 deviation from the historical value (#3b82f6, Blue-500): 4.0:1 on
+    # BG_CARD; Blue-400 measures 5.8:1 on BG_CARD.
+    INFO_BLUE: str = "#60a5fa"         # Blue-400
     
     # Neutral Colors (Grays)
     BG_DARK: str = "#0f172a"           # Slate-900 - Main background
@@ -59,7 +79,11 @@ class ColorPalette:
     # Text Colors
     TEXT_PRIMARY: str = "#f8fafc"      # Slate-50 - Main text
     TEXT_SECONDARY: str = "#cbd5e1"    # Slate-300 - Secondary text
-    TEXT_MUTED: str = "#64748b"        # Slate-500 - Muted/disabled text
+    # R-14 deviation from the historical value (#64748b, Slate-500): measured
+    # 3.8:1 on BG_DARK — below WCAG AA for normal-size text. Slate-400 measures
+    # 7.1:1 on BG_DARK and 5.7:1 on BG_CARD, so the token layer now enforces
+    # AA in every theme (PLAN §2.6 / task requirement 5).
+    TEXT_MUTED: str = "#94a3b8"        # Slate-400 - Muted/disabled text
     TEXT_DARK: str = "#0f172a"         # Slate-900 - Dark text on light backgrounds
     
     # Border/Divider Colors
@@ -75,7 +99,32 @@ class ColorPalette:
     GOLD: str = "#eab308"              # Gold rank
     SILVER: str = "#a1a1aa"            # Silver rank
     BRONZE: str = "#cd7f32"            # Bronze rank
-    
+
+    # R-14 design-system tokens (PLAN §2.1). Delta/rank colors are the
+    # redundant channel: consumers add ▲/▼/─ or 1ST/2ND/3RD ▮ glyphs.
+    DELTA_UP: str = "#4EBF71"          # Improvement / faster / higher score
+    # R-14 deviation from the plan's proposal (#ba3c5b): measured 3.4:1 on
+    # BG_DARK — fails AA. Red-300 measures 6.6:1, keeping the rose family.
+    DELTA_DOWN: str = "#f87171"        # Regression / slower
+    DELTA_FLAT: str = "#94a3b8"        # No change
+    RANK_1: str = GOLD                 # Rank text color (glyph + color)
+    RANK_2: str = SILVER
+    RANK_3: str = BRONZE
+    BG_INPUT: str = "#1e293b"          # Input/Select field fill
+
+    # CRT overlay row tint (alpha via Theme.text_alpha). Reserved for the
+    # CRT-overlay chunk; a token, not a CSS class.
+    SCANLINE: str = "#000000"
+
+    # Structural scale (theme-invariant; wires the deleted SpacingScale).
+    SPACE_1: str = "1"
+    SPACE_2: str = "2"
+    SPACE_3: str = "3"
+    SPACE_4: str = "4"
+    SPACE_6: str = "6"
+    SPACE_8: str = "8"
+    FONT_WEIGHT_EMPHASIS: str = "bold"
+
     @classmethod
     def get_rgb(cls, hex_color: str) -> Tuple[int, int, int]:
         """
@@ -104,93 +153,11 @@ class ColorPalette:
         r, g, b = cls.get_rgb(hex_color)
         return f"rgb({r}, {g}, {b})"
 
-@dataclass(frozen=True)
-class SpacingScale:
-    """
-    Consistent spacing scale based on 2px base unit.
-    All margins and paddings should use these values.
-    """
-    SPACING_XS: int = 1      # Extra small - minimal spacing
-    SPACING_SM: int = 2      # Small - compact elements
-    SPACING_MD: int = 4      # Medium - standard spacing
-    SPACING_LG: int = 8      # Large - generous spacing
-    SPACING_XL: int = 16     # Extra large - section dividers
-    SPACING_2XL: int = 32    # Two extra large - major sections
-    
-    @classmethod
-    def get(cls, size_name: str) -> int:
-        """
-        Get spacing value by name.
-        
-        Args:
-            size_name: One of SPACING_XS, SPACING_SM, etc.
-            
-        Returns:
-            Spacing value in pixels
-        """
-        return getattr(cls, size_name)
-    
-    @classmethod
-    def double(cls, base_size: int) -> int:
-        """
-        Double a spacing value (useful for margins).
-        
-        Args:
-            base_size: Base spacing value from SpacingScale
-            
-        Returns:
-            Doubled spacing value
-        """
-        return base_size * 2
-
-
-@dataclass(frozen=True)
-class Typography:
-    """
-    Typography tokens for consistent text styling.
-    """
-    # Font Weights
-    FONT_LIGHT: int = 300
-    FONT_NORMAL: int = 400
-    FONT_MEDIUM: int = 500
-    FONT_SEMIBOLD: int = 600
-    FONT_BOLD: int = 700
-    FONT_EXTRABOLD: int = 800
-    
-    # Font Sizes (in pixels)
-    TEXT_XS: int = 12        # Extra small - captions, hints
-    TEXT_SM: int = 14        # Small - secondary text
-    TEXT_MD: int = 16        # Medium - body text
-    TEXT_LG: int = 18        # Large - headings
-    TEXT_XL: int = 20        # Extra large - section headers
-    TEXT_2XL: int = 24       # Two extra large - page titles
-    TEXT_3XL: int = 30       # Three extra large - hero text
-    
-    @classmethod
-    def get_weight(cls, weight_name: str) -> int:
-        """
-        Get font weight by name.
-        
-        Args:
-            weight_name: One of FONT_LIGHT, FONT_NORMAL, etc.
-            
-        Returns:
-            Font weight value
-        """
-        return getattr(cls, weight_name)
-    
-    @classmethod
-    def get_size(cls, size_name: str) -> int:
-        """
-        Get font size by name.
-        
-        Args:
-            size_name: One of TEXT_XS, TEXT_SM, etc.
-            
-        Returns:
-            Font size in pixels
-        """
-        return getattr(cls, size_name)
+# NOTE (R-14 / audit C5): the dead `SpacingScale` and `Typography` classes that
+# used to live here are DELETED, not wired. They were never imported by any
+# module, their names (SPACING_XS..SPACING_2XL, FONT_LIGHT..FONT_EXTRABOLD)
+# matched no consumer, and the design system now exposes the same scale as
+# real tokens: `space-1`..`space-6` + `font-weight-emphasis` below.
 
 
 # =============================================================================
@@ -247,6 +214,25 @@ class ArcadePalette:
     SILVER: str = "#d8d8f0"            # Silver rank
     BRONZE: str = "#ff9e5e"            # Bronze rank
 
+    # R-14 design-system tokens (PLAN §2.1/§2.2).
+    DELTA_UP: str = "#39ff14"          # Neon green (same as success)
+    DELTA_DOWN: str = "#ff073a"        # Neon red (same as error)
+    DELTA_FLAT: str = "#8578aa"        # Muted lavender
+    RANK_1: str = "#ffcc00"            # Neon yellow
+    RANK_2: str = "#d8d8f0"            # Lavender white
+    RANK_3: str = "#ff9e5e"            # Neon orange
+    BG_INPUT: str = "#160829"          # Field fill, one step above bg-dark
+
+    SCANLINE: str = "#000000"          # CRT row tint (alpha via text_alpha)
+
+    SPACE_1: str = "1"
+    SPACE_2: str = "2"
+    SPACE_3: str = "3"
+    SPACE_4: str = "4"
+    SPACE_6: str = "6"
+    SPACE_8: str = "8"
+    FONT_WEIGHT_EMPHASIS: str = "bold"
+
 
 @dataclass(frozen=True)
 class HighContrastPalette:
@@ -301,6 +287,26 @@ class HighContrastPalette:
     SILVER: str = "#ffffff"            # Silver rank
     BRONZE: str = "#ff9900"            # Bronze rank (9.8:1)
 
+    # R-14 design-system tokens (PLAN §2.1/§2.6.3): AAA option — every
+    # text-grade token >= 7:1 on both BG_DARK and BG_CARD.
+    DELTA_UP: str = "#00ff00"          # 15.3:1
+    DELTA_DOWN: str = "#ff6e6e"        # 7.7:1 (the neon red only reaches 5.3:1)
+    DELTA_FLAT: str = "#f0f0f0"        # 18.4:1
+    RANK_1: str = "#ffff00"
+    RANK_2: str = "#ffffff"
+    RANK_3: str = "#ff9900"
+    BG_INPUT: str = "#0a0a0a"          # Same as BG_CARD: borders, not fills
+
+    SCANLINE: str = "#000000"          # CRT row tint (alpha via text_alpha)
+
+    SPACE_1: str = "1"
+    SPACE_2: str = "2"
+    SPACE_3: str = "3"
+    SPACE_4: str = "4"
+    SPACE_6: str = "6"
+    SPACE_8: str = "8"
+    FONT_WEIGHT_EMPHASIS: str = "bold"
+
 
 # Maps every palette attribute to its TCSS variable name (without '$').
 # All three palettes share identical field names (asserted in tests).
@@ -333,7 +339,36 @@ TOKEN_VARIABLE_MAP: dict[str, str] = {
     "GOLD": "color-gold",
     "SILVER": "color-silver",
     "BRONZE": "color-bronze",
+    # R-14 design-system tokens (PLAN §2.1). Shared field names across all
+    # three palettes; asserted by tests/test_theme_tokens.py.
+    "DELTA_UP": "color-delta-up",
+    "DELTA_DOWN": "color-delta-down",
+    "DELTA_FLAT": "color-delta-flat",
+    "RANK_1": "color-rank-1",
+    "RANK_2": "color-rank-2",
+    "RANK_3": "color-rank-3",
+    "BG_INPUT": "bg-input",
+    "SCANLINE": "color-scanline",
+    "SPACE_1": "space-1",
+    "SPACE_2": "space-2",
+    "SPACE_3": "space-3",
+    "SPACE_4": "space-4",
+    "SPACE_6": "space-6",
+    "SPACE_8": "space-8",
+    "FONT_WEIGHT_EMPHASIS": "font-weight-emphasis",
 }
+
+#: Palette fields that are NOT hex colors (structural scale values).
+#: Everything else in TOKEN_VARIABLE_MAP is a #rrggbb color (asserted).
+STRUCTURAL_PALETTE_FIELDS: frozenset[str] = frozenset(
+    {
+        "SPACE_1", "SPACE_2", "SPACE_3", "SPACE_4", "SPACE_6", "SPACE_8",
+        "FONT_WEIGHT_EMPHASIS",
+    }
+)
+
+#: The one spacing scale, in columns/rows (PLAN §2.4).
+SPACE_SCALE: tuple[str, ...] = ("1", "2", "3", "4", "6", "8")
 
 
 def palette_to_variables(

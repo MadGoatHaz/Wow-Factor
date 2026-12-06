@@ -116,13 +116,16 @@ class TestToastMessage:
 class TestColorMapping:
     """Each NotificationType maps to its expected bg/fg colors."""
 
+    # R-14: bg comes from the severity token (classic pool fallback keeps the
+    # historical values); fg is text-dark on EVERY severity background — the
+    # old light-on-neon pairing measured ~1.2:1 on success (AA needs 4.5).
     def test_info_colors(self, info_toast):
         assert info_toast.bg_color == ColorPalette.INFO_BLUE
-        assert info_toast.fg_color == ColorPalette.TEXT_PRIMARY
+        assert info_toast.fg_color == ColorPalette.TEXT_DARK
 
     def test_success_colors(self, success_toast):
         assert success_toast.bg_color == ColorPalette.SUCCESS_GREEN
-        assert success_toast.fg_color == ColorPalette.TEXT_PRIMARY
+        assert success_toast.fg_color == ColorPalette.TEXT_DARK
 
     def test_warning_colors(self, warning_toast):
         assert warning_toast.bg_color == ColorPalette.WARNING_YELLOW
@@ -130,13 +133,17 @@ class TestColorMapping:
 
     def test_error_colors(self, error_toast):
         assert error_toast.bg_color == ColorPalette.ERROR_RED
-        assert error_toast.fg_color == ColorPalette.TEXT_PRIMARY
+        assert error_toast.fg_color == ColorPalette.TEXT_DARK
 
-    def test_colors_class_dict_matches(self):
-        assert ToastNotification.COLORS[NotificationType.INFO]["bg"] == ColorPalette.INFO_BLUE
-        assert ToastNotification.COLORS[NotificationType.SUCCESS]["bg"] == ColorPalette.SUCCESS_GREEN
-        assert ToastNotification.COLORS[NotificationType.WARNING]["bg"] == ColorPalette.WARNING_YELLOW
-        assert ToastNotification.COLORS[NotificationType.ERROR]["bg"] == ColorPalette.ERROR_RED
+    def test_colors_resolve_from_theme_variables(self):
+        from ui.notifications import notification_colors
+        from ui.theme import ARCADE_THEME_VARIABLES
+        colors = notification_colors(ARCADE_THEME_VARIABLES)
+        assert colors[NotificationType.SUCCESS]["bg"] == "#39ff14"
+        assert colors[NotificationType.ERROR]["bg"] == "#ff073a"
+        assert colors[NotificationType.INFO]["bg"] == "#05d9e8"
+        assert colors[NotificationType.WARNING]["bg"] == "#ffe600"
+        assert all(c["fg"] == ARCADE_THEME_VARIABLES["text-dark"] for c in colors.values())
 
 
 # ---------------------------------------------------------------------------
@@ -217,7 +224,7 @@ class TestStacking:
         t1 = ToastNotification(message="t1", type_=NotificationType.SUCCESS)
         t2 = ToastNotification(message="t2", type_=NotificationType.ERROR)
         assert t1.bg_color != t2.bg_color
-        assert t1.fg_color == t2.fg_color  # both are ColorPalette.TEXT_PRIMARY
+        assert t1.fg_color == t2.fg_color  # fg is text-dark for every severity
 
 
 # ---------------------------------------------------------------------------

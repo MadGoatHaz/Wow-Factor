@@ -17,7 +17,7 @@ from textual.widgets import (
 from textual.containers import Container, Horizontal
 from textual.binding import Binding
 
-from ui.shared import RETRO_GRADIENT_COLORS, colorize_text_gradient, WowFactorHeader
+from ui.shared import colorize_text_gradient, theme_token, WowFactorHeader, app_gradient_ramp
 
 # Import core functions for data access and formatting
 from core.benchmark import (
@@ -49,7 +49,7 @@ class CompareCPUScreen(BaseScreen):
     def compose(self) -> ComposeResult:
         with Container(classes="screen-container"):
             yield WowFactorHeader(id="app-header")
-            yield Static(colorize_text_gradient("CPU COMPARISON", RETRO_GRADIENT_COLORS), classes="title")
+            yield Static(colorize_text_gradient("CPU COMPARISON", app_gradient_ramp(self.app)), classes="title")
 
             # CPU selection area
             with Horizontal(classes="cpu-selection"):
@@ -224,35 +224,48 @@ class CompareCPUScreen(BaseScreen):
         stats1 = self._calc_stats(cpu1_data)
         stats2 = self._calc_stats(cpu2_data)
 
-        # Define metrics where higher is better
-        higher_is_better = {"avg", "max", "min"}
-        # For stddev, lower is better (more consistent)
-        lower_is_better = {"stddev"}
-
-        metrics: list[tuple[str, str, float, float, bool]] = [
+        # Direction semantics: True = higher is better, False = lower is
+        # better, None = metadata row (never direction-flagged).
+        metrics: list[tuple[str, str, float, float, bool | None]] = [
             ("Average OPS/sec", "avg", stats1["avg"], stats2["avg"], True),
             ("Max OPS/sec", "max", stats1["max"], stats2["max"], True),
             ("Min OPS/sec", "min", stats1["min"], stats2["min"], True),
             ("Std Dev OPS/sec", "stddev", stats1["stddev"], stats2["stddev"], False),
-            ("Sample Count", "count", float(stats1["count"]), float(stats2["count"]), True),
+            # D13 (audit): Sample Count is a metadata count, NOT a performance
+            # metric — it used to be flagged higher-is-better and got green/bold.
+            ("Sample Count", "count", float(stats1["count"]), float(stats2["count"]), None),
         ]
 
-        for display_name, key, val1, val2, higher_better in metrics:
-            # Determine which value is better
-            if higher_better:
-                better = 1 if val1 >= val2 else (2 if val2 > val1 else 0)
-            else:
-                better = 1 if val1 <= val2 else (2 if val2 < val1 else 0)
+        # R-14: better/worse is glyph-FIRST (▲/▼/─, plain-text so it survives
+        # any terminal and any color vision) with the $color-delta-* tokens as
+        # the redundant channel, resolved from the active theme. The old
+        # [bold green]/[dim] markup hardcoded colors ([dim] also violates the
+        # high-contrast theme's own no-dim rule) and was color-only.
+        up = theme_token(self.app, "color-delta-up")
+        down = theme_token(self.app, "color-delta-down")
+        flat = theme_token(self.app, "color-delta-flat")
 
+        for display_name, key, val1, val2, higher_better in metrics:
             cell1_value = format_large_number(val1)
             cell2_value = format_large_number(val2)
 
-            # Apply Rich markup for better (green/bold) or worse (dim) values
-            if better == 1:
-                cell1_value = f"[bold green]{cell1_value}[/]"
-                cell2_value = f"[dim]{cell2_value}[/]"
-            elif better == 2:
-                cell1_value = f"[dim]{cell1_value}[/]"
-                cell2_value = f"[bold green]{cell2_value}[/]"
+            if higher_better is None:
+                pass  # metadata row: no direction, no color, no glyph
+            else:
+                # Determine which value is better
+                if higher_better:
+                    better = 1 if val1 >= val2 else (2 if val2 > val1 else 0)
+                else:
+                    better = 1 if val1 <= val2 else (2 if val2 < val1 else 0)
+
+                if better == 1:
+                    cell1_value = f"[{up}]▲ {cell1_value}[/{up}]"
+                    cell2_value = f"[{down}]▼ {cell2_value}[/{down}]"
+                elif better == 2:
+                    cell1_value = f"[{down}]▼ {cell1_value}[/{down}]"
+                    cell2_value = f"[{up}]▲ {cell2_value}[/{up}]"
+                else:
+                    cell1_value = f"[{flat}]─ {cell1_value}[/{flat}]"
+                    cell2_value = f"[{flat}]─ {cell2_value}[/{flat}]"
 
             table.add_row(display_name, cell1_value, cell2_value)

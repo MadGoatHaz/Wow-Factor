@@ -15,6 +15,8 @@ Proves, through real pilots against a real on-disk nested corpus:
 
 from __future__ import annotations
 
+import re
+
 import pytest
 from textual.widgets import DataTable, Input
 
@@ -88,9 +90,13 @@ class TestBestScoresRendersNestedValues:
             await pilot.pause()
             table = screen.query_one("#best_scores_table", DataTable)
             rows = table_rows(table)
-            assert rows[0]["rank"] == RANK_LABELS[1]  # "1ST ▮"
-            assert rows[1]["rank"] == RANK_LABELS[2]  # "2ND ▮"
-            assert rows[2]["rank"] == RANK_LABELS[3]  # "3RD ▮"
+            # R-14: rank cells carry the color-rank-* token as runtime markup
+            # (DataTable cells cannot take CSS classes); the glyph + ordinal
+            # remain the primary signal, so strip the markup before comparing.
+            strip = lambda cell: re.sub(r"\[[^\]]*\]", "", cell)
+            assert strip(rows[0]["rank"]) == RANK_LABELS[1]  # "1ST ▮"
+            assert strip(rows[1]["rank"]) == RANK_LABELS[2]  # "2ND ▮"
+            assert strip(rows[2]["rank"]) == RANK_LABELS[3]  # "3RD ▮"
             assert "▮" in rows[0]["rank"]
 
     async def test_search_matches_cpu_platform_and_timestamp(

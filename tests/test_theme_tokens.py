@@ -38,18 +38,37 @@ class TestPaletteCompleteness:
         assert classic == arcade == high_contrast
 
     def test_all_palette_values_are_valid_hex(self):
+        """Color fields are #rrggbb; structural fields carry the scale."""
+        from ui.theme import SPACE_SCALE, STRUCTURAL_PALETTE_FIELDS
         for palette_cls in (ColorPalette, ArcadePalette, HighContrastPalette):
             palette = palette_cls()
             for f in fields(palette_cls):
                 value = getattr(palette, f.name)
-                assert HEX_RE.match(value), (
-                    f"{palette_cls.__name__}.{f.name}={value!r} is not #rrggbb"
-                )
+                if f.name in STRUCTURAL_PALETTE_FIELDS:
+                    if f.name == "FONT_WEIGHT_EMPHASIS":
+                        assert value == "bold", value
+                    else:
+                        assert value in SPACE_SCALE, (
+                            f"{palette_cls.__name__}.{f.name}={value!r} "
+                            f"not in the spacing scale {SPACE_SCALE}"
+                        )
+                else:
+                    assert HEX_RE.match(value), (
+                        f"{palette_cls.__name__}.{f.name}={value!r} is not #rrggbb"
+                    )
 
     def test_palette_to_variables_covers_full_token_map(self):
+        from ui.theme import STRUCTURAL_PALETTE_FIELDS
         variables = palette_to_variables(ArcadePalette())
         assert set(variables) == set(TOKEN_VARIABLE_MAP.values())
-        assert all(HEX_RE.match(value) for value in variables.values())
+        structural = {
+            TOKEN_VARIABLE_MAP[f] for f in STRUCTURAL_PALETTE_FIELDS
+        }
+        hex_values = [
+            v for name, v in variables.items() if name not in structural
+        ]
+        assert hex_values
+        assert all(HEX_RE.match(v) for v in hex_values)
 
 
 class TestClassicVerbatim:
@@ -59,11 +78,14 @@ class TestClassicVerbatim:
         "color-primary": "#06b6d4",
         "color-accent-magenta": "#d946ef",
         "color-success": "#22c55e",
-        "color-error": "#ef4444",
+        # R-14: bumped from the historical #ef4444 (3.9:1 on bg-card, below AA)
+        "color-error": "#fb7185",
         "bg-dark": "#0f172a",
         "bg-card": "#1e293b",
         "text-primary": "#f8fafc",
-        "text-muted": "#64748b",
+        # R-14: bumped from the historical #64748b (measured 3.8:1 on bg-dark,
+        # below WCAG AA for normal text) to slate-400 (7.1:1).
+        "text-muted": "#94a3b8",
         "border-subtle": "#334155",
         "color-gold": "#eab308",
         "color-silver": "#a1a1aa",

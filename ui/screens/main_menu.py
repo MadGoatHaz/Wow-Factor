@@ -3,7 +3,25 @@ from textual.widgets import Button, Footer, Static
 from textual.containers import Container
 
 # Import shared components to avoid circular imports
-from ui.shared import WowFactorHeader, RETRO_GRADIENT_COLORS, colorize_text_gradient
+from ui.shared import WowFactorHeader
+
+# R-14: the front door was entirely unstyled. Display-level banner uses the
+# README figlet block (AsciiLogo does NOT exist in Textual 8.2.8 — verified at
+# runtime: `from textual.widgets import AsciiLogo` raises ImportError), so the
+# banner is a Static with the block lettering as content. Section separators
+# are ▓▒░ dither rules (.scanline-rule), zero perf cost.
+_BANNER_FIGLET = r"""
+ __      __               ___________              __
+/  \    /  \______  _  __ \_   _____/____    _____/  |_  ___________
+\   \/\/   /  _ \ \/ \/ /  |    __) \__  \ _/ ___\   __\/  _ \_  __ \
+ \        (  <_> )     /   |     \   / __ \\  \___|  | (  <_> )  | \/
+  \__/\  / \____/ \/\_/    \___  /  (____  /\___  >__|  \____/|__|
+       \/                      \/        \/     \/
+"""
+BANNER_FIGLET = _BANNER_FIGLET.strip("\n")
+
+#: CRT dither section rule (PLAN §2.5).
+SCANLINE_RULE = "▓▒░" * 20
 
 # R-03 (audit C4): invalid-file counting goes through the typed ResultIndex
 # contract in core.results — no inline json scan, no hand-rolled schema check.
@@ -20,15 +38,21 @@ class MainMenuScreen(BaseScreen):
     def compose(self) -> ComposeResult:
         with Container(classes="main-menu-container"):
             yield WowFactorHeader(id="app-header")
-            with Container(classes="menu-grid"):
+            with Container(classes="pixel-border"):
+                yield Static(BANNER_FIGLET, classes="neon-title menu-banner")
+            yield Static(SCANLINE_RULE, classes="scanline-rule")
+            with Container(classes="menu-grid neon-panel"):
                 yield Button("Run New Benchmark", id="run_single_benchmark", variant="primary", classes="action-btn")
                 yield Button("Run Batch Benchmark", id="run_batch_benchmark", variant="primary", classes="action-btn")
+                yield Static(SCANLINE_RULE, classes="scanline-rule")
                 yield Button("View Best Score per Machine", id="view_best_scores", variant="primary", classes="action-btn")
                 yield Button("Compare a Specific CPU", id="compare_cpu", variant="primary", classes="action-btn")
                 yield Button("View All Scores (Full List)", id="view_all_scores", variant="primary", classes="action-btn")
                 yield Button("View Analytics", id="view_analytics", variant="primary", classes="action-btn")
                 yield Button("View Trends", id="view_trends", variant="primary", classes="action-btn")
+                yield Static(SCANLINE_RULE, classes="scanline-rule")
                 yield Button("Clear Invalid Scores", id="clear_invalid_confirm", variant="error", classes="action-btn")
+                yield Static(SCANLINE_RULE, classes="scanline-rule")
                 yield Button("Manage Profiles", id="manage_profiles", variant="primary", classes="action-btn")
                 yield Button("Quit", id="quit_app", variant="default", classes="action-btn")
             yield Static("Awaiting command>", id="command_prompt")

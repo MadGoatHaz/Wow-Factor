@@ -10,7 +10,7 @@ from textual.message import Message
 from textual.widgets import Static, Button, Footer, Footer
 
 from ui.screens.base_screen import BaseScreen
-from ui.shared import RETRO_GRADIENT_COLORS, WowFactorHeader, colorize_text_gradient
+from ui.shared import WowFactorHeader, app_gradient_ramp, colorize_text_gradient
 
 
 class ClearInvalidScoresConfirmationScreen(BaseScreen):
@@ -32,7 +32,7 @@ class ClearInvalidScoresConfirmationScreen(BaseScreen):
         with Container():
             yield WowFactorHeader(id="app-header")
             yield Static(
-                colorize_text_gradient("CLEAR INVALID SCORES", RETRO_GRADIENT_COLORS),
+                colorize_text_gradient("CLEAR INVALID SCORES", app_gradient_ramp(self.app)),
                 classes="title"
             )
             yield Static(f"Found {self.invalid_count} invalid score file(s).", id="info_display")

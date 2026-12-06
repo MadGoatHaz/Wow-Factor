@@ -16,7 +16,7 @@ from textual.events import Key
 import datetime
 import logging
 
-from ui.shared import RETRO_GRADIENT_COLORS, colorize_text_gradient, WowFactorHeader
+from ui.shared import app_gradient_ramp, colorize_text_gradient, WowFactorHeader
 
 # Import layout optimization utilities for efficient column width calculation
 from ui.layout_utils import LayoutOptimizer
@@ -68,7 +68,7 @@ class ViewAllScoresScreen(BaseScreen):
     def compose(self) -> ComposeResult:
         with Container(classes="screen-container"):
             yield WowFactorHeader(id="app-header")
-            yield Static(colorize_text_gradient("ALL SCORES (FULL LIST)", RETRO_GRADIENT_COLORS), classes="title")
+            yield Static(colorize_text_gradient("ALL SCORES (FULL LIST)", app_gradient_ramp(self.app)), classes="title")
             yield Static("Search:", id="search_label", classes="form-label")
             yield Input(placeholder="Search CPU model, platform, or timestamp...", id="search_input", classes="search-input form-input")
             yield Static("Loading all scores...", id="loading_display")

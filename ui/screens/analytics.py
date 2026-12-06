@@ -17,7 +17,7 @@ from textual.message import Message
 
 from .base_screen import ScreenWithServices, BaseScreen
 # Import shared components to avoid circular imports
-from ui.shared import WowFactorHeader, RETRO_GRADIENT_COLORS, colorize_text_gradient
+from ui.shared import WowFactorHeader, app_gradient_ramp, colorize_text_gradient
 
 # Import remaining components directly
 from textual.widgets import TabbedContent, TabPane
@@ -72,7 +72,7 @@ class TrendsChartScreen(BaseScreen):
     def compose(self) -> ComposeResult:
         with Container():
             yield WowFactorHeader(id="app-header")
-            yield Static(colorize_text_gradient("BENCHMARK TRENDS OVER TIME", RETRO_GRADIENT_COLORS), classes="title compact-header")
+            yield Static(colorize_text_gradient("BENCHMARK TRENDS OVER TIME", app_gradient_ramp(self.app)), classes="title compact-header")
             
             # Create tabs for each CPU that has been benchmarked
             with TabbedContent(classes="analytics-container"):
@@ -232,7 +232,7 @@ class AnalyticsScreen(BaseScreen):
     def compose(self) -> ComposeResult:
         with Container():
             yield WowFactorHeader(id="app-header")
-            yield Static(colorize_text_gradient("ANALYTICS DASHBOARD", RETRO_GRADIENT_COLORS), classes="title compact-header")
+            yield Static(colorize_text_gradient("ANALYTICS DASHBOARD", app_gradient_ramp(self.app)), classes="title compact-header")
             
             with TabbedContent(classes="analytics-container"):
                 with TabPane("Average by CPU"):

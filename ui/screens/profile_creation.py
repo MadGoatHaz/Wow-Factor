@@ -38,63 +38,15 @@ class ProfileCreationScreen(BaseScreen):
         Binding("q", "quit", "Quit", show=True),
     ]
 
-    DEFAULT_CSS = """
-    ProfileCreationScreen {
-        align: center top;
-        padding: 1 4;
-    }
-
-    #profile_form_container {
-        width: 100%;
-        max-width: 60;
-        height: auto;
-    }
-
-    #profile_title {
-        text-style: bold;
-        margin-bottom: 1;
-    }
-
-    .form-field {
-        margin-bottom: 1;
-    }
-
-    .form-field > Label {
-        width: 16;
-        margin-bottom: 0;
-    }
-
-    .form-field > Input {
-        width: 1fr;
-    }
-
-    .form-error {
-        color: red;
-        text-style: italic;
-        margin-top: 0;
-        margin-bottom: 1;
-        display: none;
-    }
-
-    .form-error.visible {
-        display: block;
-    }
-
-    #profile_buttons {
-        dock: bottom;
-        width: 100%;
-        content-align: center bottom;
-        margin-bottom: 1;
-    }
-
-    #save_profile_btn {
-        dock: right;
-    }
-
-    #cancel_profile_btn {
-        dock: right;
-    }
-    """
+    # R-14 (audit DESIGN_SYSTEM item 6): the private DEFAULT_CSS is DELETED.
+    # It hardcoded `color: red` for .form-error and duplicated six selectors
+    # that already live in ui/styles.tcss; DEFAULT_CSS wins on this screen, so
+    # the form rendered off-theme. All of its rules now exist globally in
+    # styles.tcss (ProfileCreationScreen, #profile_form_container, .form-field
+    # > Label/Input, .form-error(.visible), #profile_buttons, #save_profile_btn,
+    # #cancel_profile_btn) and resolve $color-error / $space-* from the active
+    # theme. The screen's .form-error.visible class-toggle pattern was already
+    # correct and is the pattern the benchmark screens adopted (R-14).
 
     def __init__(self) -> None:
         super().__init__()

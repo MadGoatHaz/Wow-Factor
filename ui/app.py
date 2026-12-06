@@ -27,7 +27,24 @@ from ui.layout_utils import DataTableLayoutManager
 THEME_ENV_VAR = "WOWFACTOR_THEME"
 THEME_SETTING_KEY = "theme"
 
-from ui.shared import RETRO_GRADIENT_COLORS, colorize_text_gradient, WowFactorHeader
+# Motion / presentation preferences (PLAN §2.6.4, §4.7). All default OFF; the
+# Settings screen (R-12) writes them through the same JSON store. The reduced-
+# motion path is the CONTRACT these keys carry: when `reduced_motion` is true,
+# screens must skip CRT overlay, flicker/blink, ceremony animation and any
+# set_timer-driven visual pulse. Today ui/ contains no timers or animations at
+# all (verified by grep), so the path is plumbing + contract until the
+# CRT/ceremony surfaces land; the SettingsScreen reads the same keys.
+REDUCED_MOTION_SETTING_KEY = "reduced_motion"
+CRT_OVERLAY_SETTING_KEY = "crt_overlay"
+CEREMONY_SETTING_KEY = "ceremony"
+SOUND_SETTING_KEY = "sound"
+MOTION_SETTING_DEFAULTS: dict[str, bool] = {
+    REDUCED_MOTION_SETTING_KEY: False,
+    CRT_OVERLAY_SETTING_KEY: False,
+    CEREMONY_SETTING_KEY: False,
+    SOUND_SETTING_KEY: False,
+}
+
 from ui.screens.main_menu import MainMenuScreen
 from ui.screens.benchmark import RunSingleBenchmarkScreen, RunBatchBenchmarkScreen
 from ui.screens.views import ViewBestScoresScreen, CompareCPUScreen, ViewAllScoresScreen
@@ -198,6 +215,18 @@ class WowFactorTUI(App):
                 "Ignoring persisted theme %r (not a WowFactor theme)", saved
             )
         return DEFAULT_THEME_NAME
+
+    @property
+    def reduced_motion(self) -> bool:
+        """True when the user opted out of motion (PLAN §2.6.4).
+
+        Screens consult this before scheduling any visual pulse, CRT overlay
+        or ceremony animation. Read live (not cached) so the Settings screen
+        can flip it at runtime.
+        """
+        return bool(
+            self.config_manager.get_setting(REDUCED_MOTION_SETTING_KEY, False)
+        )
 
     def get_theme_variable_defaults(self) -> dict[str, str]:
         """Classic palette as the fallback pool for every TCSS token.

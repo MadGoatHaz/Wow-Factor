@@ -7,7 +7,7 @@ from textual.containers import Container, VerticalScroll, Horizontal
 from textual.worker import WorkerCancelled
 
 # Import shared components to avoid circular imports
-from ui.shared import WowFactorHeader, RETRO_GRADIENT_COLORS, colorize_text_gradient
+from ui.shared import WowFactorHeader, app_gradient_ramp, colorize_text_gradient
 
 # Import core benchmark functions
 from core.benchmark import execute_single_benchmark_run, format_large_number
@@ -51,7 +51,7 @@ class RunSingleBenchmarkScreen(BaseScreen):
     def compose(self) -> ComposeResult:
         with VerticalScroll(classes="run-benchmark-screen"):
             yield WowFactorHeader(id="app-header")
-            yield Static(colorize_text_gradient("RUN NEW BENCHMARK", RETRO_GRADIENT_COLORS), classes="title")
+            yield Static(colorize_text_gradient("RUN NEW BENCHMARK", app_gradient_ramp(self.app)), classes="title")
             yield Static("Enter test duration in seconds (minimum 1):", classes="form-label")
             yield Input(value="15", placeholder="Duration (seconds)", id="duration_input", type="integer", classes="form-input")
             yield Static("", id="duration_error", classes="validation-error")
@@ -78,12 +78,19 @@ class RunSingleBenchmarkScreen(BaseScreen):
         self._benchmark_duration = 0  # Track duration for progress bar
 
     def _show_inline_error(self, widget_id: str, message: str) -> None:
-        self.query_one(f"#{widget_id}", Static).update(f"[red]{message}[/red]")
-        self.query_one(f"#{widget_id}", Static).display = True
+        # R-14: toggle the `.visible` CLASS (display:none + .visible{display:block}
+        # in styles.tcss), not the `.display` attribute. The old attribute toggle
+        # fought `visibility: hidden` in the CSS and left every inline error on
+        # this screen written but invisible (verified at runtime). No hardcoded
+        # [red] markup either — the color comes from the $color-error token.
+        error = self.query_one(f"#{widget_id}", Static)
+        error.update(message)
+        error.add_class("visible")
 
     def _clear_inline_error(self, widget_id: str) -> None:
-        self.query_one(f"#{widget_id}", Static).update("")
-        self.query_one(f"#{widget_id}", Static).display = False
+        error = self.query_one(f"#{widget_id}", Static)
+        error.update("")
+        error.remove_class("visible")
 
     def action_go_back(self) -> None:
         self.navigation.go_back()
@@ -302,7 +309,7 @@ class RunBatchBenchmarkScreen(BaseScreen):
     def compose(self) -> ComposeResult:
         with VerticalScroll(classes="run-benchmark-screen"):
             yield WowFactorHeader(id="app-header")
-            yield Static(colorize_text_gradient("RUN BATCH BENCHMARK", RETRO_GRADIENT_COLORS), classes="title")
+            yield Static(colorize_text_gradient("RUN BATCH BENCHMARK", app_gradient_ramp(self.app)), classes="title")
             yield Static("Number of batch runs (2-100):", classes="form-label")
             yield Input(value="5", placeholder="Batch Runs (2-100)", id="batch_runs_input", type="integer", classes="form-input")
             yield Static("", id="batch_runs_error", classes="validation-error")
@@ -335,12 +342,17 @@ class RunBatchBenchmarkScreen(BaseScreen):
         self._total_batch_runs = 0  # Track total for progress bar
 
     def _show_inline_error(self, widget_id: str, message: str) -> None:
-        self.query_one(f"#{widget_id}", Static).update(f"[red]{message}[/red]")
-        self.query_one(f"#{widget_id}", Static).display = True
+        # R-14: same class-toggle pattern as RunSingleBenchmarkScreen (see
+        # there for the bug this replaces: `.display` toggle vs
+        # `visibility: hidden` => invisible inline errors).
+        error = self.query_one(f"#{widget_id}", Static)
+        error.update(message)
+        error.add_class("visible")
 
     def _clear_inline_error(self, widget_id: str) -> None:
-        self.query_one(f"#{widget_id}", Static).update("")
-        self.query_one(f"#{widget_id}", Static).display = False
+        error = self.query_one(f"#{widget_id}", Static)
+        error.update("")
+        error.remove_class("visible")
 
     def action_go_back(self) -> None:
         self.navigation.go_back()

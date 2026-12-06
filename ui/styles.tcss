@@ -24,9 +24,10 @@ Screen {
     border-bottom: $arc-header-rule $arc-header-rule-color;
 }
 
-/* Retro lettering / section titles */
+/* Retro lettering / display-level titles (main-menu banner, h1s).
+   Weight comes from the font-weight-emphasis token, not a literal. */
 .neon-title {
-    text-style: bold;
+    text-style: $font-weight-emphasis;
     color: $arc-title;
 }
 
@@ -38,11 +39,13 @@ Screen {
 .neon-panel {
     border: $arc-panel-frame $arc-panel-color;
     background: $bg-card;
-    padding: 1 2;
+    padding: $space-1 $space-2;
 }
 
-/* CRT scanline separator scaffolding. The dither glyphs (e.g. "░▒▓░") are
-   supplied as content markup; the toggleable CrtOverlay widget is UX-5. */
+/* CRT scanline separator. The dither glyphs ("▓▒░▒▓") are supplied as the
+   widget's text content (zero perf cost); consumers: the main-menu section
+   rules. The full-screen CRT overlay row tint ($color-scanline, alpha via
+   text-alpha) belongs to the CRT-overlay chunk and honors reduced-motion. */
 .scanline-rule {
     height: 1;
     color: $text-muted;
@@ -68,7 +71,7 @@ RadioButton:focus {
 
 .screen-container {
     height: 100%;
-    padding: 8;
+    padding: $space-8;
     background: $bg-dark;
 }
 
@@ -86,8 +89,7 @@ RadioButton:focus {
    SEARCH INPUTS
    ============================================ */
 
-.search-input,
-.cpu-input {
+.search-input {
     width: 100%;
     padding: 2 4;
     border: heavy $border-default;
@@ -159,22 +161,6 @@ RadioButton:focus {
 }
 
 /* ============================================
-   RANKING STYLES (Gold/Silver/Bronze)
-   ============================================ */
-
-.gold {
-    color: $color-gold;
-}
-
-.silver {
-    color: $color-silver;
-}
-
-.bronze {
-    color: $color-bronze;
-}
-
-/* ============================================
     CLEANUP SCREEN STYLES
     ============================================ */
 
@@ -235,19 +221,12 @@ RadioButton:focus {
     border: heavy $color-primary;
 }
 
-/* ============================================
-    COMPARISON TABLE BETTER/WORSE HIGHLIGHTING
-    ============================================ */
-
-/* Rich markup colors for better/worse cells */
-.better {
-    color: $color-success;
-    text-style: bold;
-}
-
-.worse {
-    color: $text-muted;
-}
+/* NOTE (R-14 / audit C5): `.better` / `.worse` / `.gold` / `.silver` /
+   `.bronze` were dead CSS (DataTable cells cannot carry CSS classes — there
+   is no per-cell style hook in Textual 8.2.8). The comparison semantics now
+   live in the token layer ($color-delta-up/down/flat) + ▲/▼/─ glyphs applied
+   as runtime theme-hex markup by the screens, and ranks use $color-rank-1/2/3
+   + 1ST/2ND/3RD ▮ glyphs. Never color-only (PLAN §2.6). */
 
 /* ============================================
     PROFILE SELECTION STYLES
@@ -258,21 +237,31 @@ RadioButton:focus {
     padding: 2 4;
 }
 
-#profile-title {
-    text-style: bold;
+/* R-14: both live spellings (#profile-title on selection, #profile_title on
+   creation — the latter lost its rule when the screen's DEFAULT_CSS was
+   deleted) share one rule. */
+#profile-title,
+#profile_title {
+    text-style: $font-weight-emphasis;
     margin-bottom: 2;
     color: $text-primary;
 }
 
 /* ============================================
     PROFILE CREATION STYLES
+    (R-14: the screen's private DEFAULT_CSS — which hardcoded `color: red`
+    and shadowed these rules — is deleted; everything below is global now.)
     ============================================ */
 
-.profile-creation-container {
+ProfileCreationScreen {
     align: center top;
-    padding: 1 4;
+    padding: $space-1 $space-4;
+}
+
+#profile_form_container {
     width: 100%;
     max-width: 60;
+    height: auto;
 }
 
 #input_profile_name,
@@ -298,7 +287,12 @@ RadioButton:focus {
 
 .form-field > Label {
     width: 16;
+    margin-bottom: 0;
     color: $text-secondary;
+}
+
+.form-field > Input {
+    width: 1fr;
 }
 
 .form-error {
@@ -317,7 +311,12 @@ RadioButton:focus {
     dock: bottom;
     width: 100%;
     content-align: center bottom;
-    margin-bottom: 1;
+    margin-bottom: $space-1;
+}
+
+#save_profile_btn,
+#cancel_profile_btn {
+    dock: right;
 }
 
 /* ============================================
@@ -335,6 +334,12 @@ Footer > .footer--bindings {
 
 /* ============================================
     INLINE VALIDATION ERRORS
+    (R-14 bugfix: `visibility: hidden` + a `.display` attribute toggle left
+    every inline error on both benchmark screens WRITTEN BUT INVISIBLE —
+    display and visibility are independent in Textual, verified at runtime.
+    Adopt the pattern profile_creation already used: display:none + a
+    `.visible` class that flips it to display:block. Screens toggle the
+    CLASS, never the attribute or the visibility property.)
     ============================================ */
 
 .validation-error {
@@ -342,6 +347,116 @@ Footer > .footer--bindings {
     text-style: italic;
     height: 1;
     margin-top: 0;
-    margin-bottom: 1;
-    visibility: hidden;
+    margin-bottom: $space-1;
+    display: none;
+}
+
+.validation-error.visible {
+    display: block;
+}
+/* ============================================
+    R-14 DESIGN SYSTEM — TYPE & SPACING SCALE
+    (PLAN §2.3/§2.4: every class referenced in ui/ Python has a rule here;
+    structural values come from $space-* / $font-weight-emphasis tokens.)
+    ============================================ */
+
+/* Input/Select field fill (token; classic keeps a slate fill, arcade a
+   deep-violet one, high-contrast pure black like its cards). */
+Input {
+    background: $bg-input;
+}
+
+/* ---- Main menu (the front door; was entirely unstyled) ---- */
+.main-menu-container {
+    height: 100%;
+    align: center top;
+    padding: 0 $space-2;
+}
+
+.menu-grid {
+    width: 100%;
+    max-width: 64;
+}
+
+.menu-banner {
+    text-align: center;
+    margin-bottom: $space-2;
+}
+
+/* ~30 action buttons across 8 screens; all were unstyled. */
+.action-btn {
+    width: 100%;
+    margin-bottom: $space-1;
+}
+
+#command_prompt {
+    color: $text-muted;
+    text-style: italic;
+    margin-top: $space-2;
+    content-align: center middle;
+}
+
+/* ---- Benchmark screens ---- */
+.run-benchmark-screen {
+    height: 100%;
+    padding: 0 $space-2;
+}
+
+.form-label {
+    color: $text-secondary;
+    margin-top: $space-2;
+    margin-bottom: $space-1;
+}
+
+.form-input {
+    width: 100%;
+    margin-bottom: $space-1;
+}
+
+.result-summary {
+    border: heavy $border-subtle;
+    background: $bg-card;
+    padding: 0 $space-2;
+    margin-top: $space-2;
+}
+
+/* ---- Analytics / trends ---- */
+.analytics-container,
+.trends-container {
+    height: 100%;
+    width: 100%;
+    padding: 0 $space-2;
+}
+
+.compact-header {
+    text-style: $font-weight-emphasis;
+    margin-bottom: $space-1;
+}
+
+.compact-button {
+    margin-top: $space-2;
+}
+
+.section-title {
+    text-style: $font-weight-emphasis;
+    color: $text-secondary;
+    margin-top: $space-2;
+    margin-bottom: $space-1;
+}
+
+.stats-cards-container {
+    margin-top: $space-1;
+}
+
+/* ---- Loading overlay (deleted wholesale by the async-loading chunk;
+        these rules keep today's overlay on-theme until then) ---- */
+.loading-message {
+    color: $text-secondary;
+}
+
+.loading-overlay-container {
+    width: 100%;
+    height: 100%;
+    align: center middle;
+    background: $bg-darker;
 }

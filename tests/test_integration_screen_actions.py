@@ -411,7 +411,7 @@ def test_toast_notification_properties():
     )
 
     assert notification.bg_color == ColorPalette.ERROR_RED
-    assert notification.fg_color == ColorPalette.TEXT_PRIMARY
+    assert notification.fg_color == ColorPalette.TEXT_DARK  # R-14: AA on severity bg
     assert notification.message == "Color test"
     assert notification.is_expired is False
 
