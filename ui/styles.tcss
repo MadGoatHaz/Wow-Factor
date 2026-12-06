@@ -1,41 +1,66 @@
 /* ============================================
-   WowFactor TUI Theme Stylesheet
-   All colors sourced from ui/theme.py ColorPalette.
-   Variables defined at top level; referenced with $name.
+   WowFactor TUI Theme Stylesheet — 80s ARCADE edition
+   Token VALUES are supplied at runtime by ui/theme.py
+   (Theme.variables + WowFactorTUI.get_theme_variable_defaults()).
+   Do NOT add `$name: value;` definitions here: Textual's parser lets
+   file-level definitions shadow Theme.variables
+   (textual/css/parse.py::substitute_references), which would silently
+   block theme switching. No hex literals either — ui/theme.py is the
+   single source of truth (PLAN UX-2).
    ============================================ */
 
 /* ============================================
-   THEME TOKENS (from ColorPalette)
+   ARCADE CHROME (theme-driven via $arc-* tokens;
+   'classic' neutralizes them to the pre-theme look)
    ============================================ */
 
-$color-gold: #eab308;
-$color-silver: #a1a1aa;
-$color-bronze: #cd7f32;
-$color-primary: #06b6d4;
-$color-primary-dark: #0891b2;
-$color-primary-blue: #3b82f6;
-$color-accent-magenta: #d946ef;
-$color-accent-pink: #ec4899;
-$color-accent-purple: #a855f7;
-$color-accent-yellow: #eab308;
-$color-accent-orange: #f97316;
-$color-success: #22c55e;
-$color-warning: #eab308;
-$color-error: #ef4444;
-$color-info: #3b82f6;
-$bg-dark: #0f172a;
-$bg-darker: #020617;
-$bg-card: #1e293b;
-$bg-hover: #334155;
-$text-primary: #f8fafc;
-$text-secondary: #cbd5e1;
-$text-muted: #64748b;
-$text-dark: #0f172a;
-$border-subtle: #334155;
-$border-default: #475569;
-$border-strong: #94a3b8;
-$gradient-start: #06b6d4;
-$gradient-end: #d946ef;
+/* Cabinet frame around every screen */
+Screen {
+    border: $arc-frame $arc-frame-color;
+}
+
+/* Neon rule under the shared app header */
+#app-header {
+    border-bottom: $arc-header-rule $arc-header-rule-color;
+}
+
+/* Retro lettering / section titles */
+.neon-title {
+    text-style: bold;
+    color: $arc-title;
+}
+
+/* Pixel-art panel scaffolding (double-line arcade frames) */
+.pixel-border {
+    border: $arc-panel-frame $arc-panel-color;
+}
+
+.neon-panel {
+    border: $arc-panel-frame $arc-panel-color;
+    background: $bg-card;
+    padding: 1 2;
+}
+
+/* CRT scanline separator scaffolding. The dither glyphs (e.g. "░▒▓░") are
+   supplied as content markup; the toggleable CrtOverlay widget is UX-5. */
+.scanline-rule {
+    height: 1;
+    color: $text-muted;
+}
+
+/* ============================================
+   FOCUS-VISIBLE (a11y, PLAN §3.3): neon border on
+   buttons, inputs, selects and other active elements
+   ============================================ */
+
+Button:focus,
+Input:focus,
+Select:focus,
+DataTable:focus,
+CheckBox:focus,
+RadioButton:focus {
+    border: $arc-focus-frame $arc-focus;
+}
 
 /* ============================================
    BASE SCREEN CONTAINERS

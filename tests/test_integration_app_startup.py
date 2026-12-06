@@ -19,11 +19,16 @@ class TestCSSParsing:
         """TCSS file must parse without raising StylesheetParseError.
 
         Catches the bug where CSS contains invalid syntax that only manifests
-        at Textual runtime, not at import time.
+        at Textual runtime, not at import time. Parsed with the classic
+        theme's variable pool: since the arcade-theme migration, token
+        values are supplied by ui/theme.py (Theme.variables /
+        get_theme_variable_defaults) instead of file-level definitions.
         """
         from textual.css.stylesheet import Stylesheet
 
-        ss = Stylesheet()
+        from ui.theme import CLASSIC_THEME_VARIABLES
+
+        ss = Stylesheet(variables=CLASSIC_THEME_VARIABLES)
         css_path = project_root / "ui" / "styles.tcss"
         ss.read(str(css_path))
 
@@ -34,7 +39,9 @@ class TestCSSParsing:
         """TCSS file must contain a meaningful number of style rules."""
         from textual.css.stylesheet import Stylesheet
 
-        ss = Stylesheet()
+        from ui.theme import CLASSIC_THEME_VARIABLES
+
+        ss = Stylesheet(variables=CLASSIC_THEME_VARIABLES)
         css_path = project_root / "ui" / "styles.tcss"
         ss.read(str(css_path))
 

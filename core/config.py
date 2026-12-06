@@ -83,6 +83,7 @@ class ConfigManager:
         self.config_dir: str = config_dir or CONFIG_DIR
         self.defaults_file: str = os.path.join(self.config_dir, "defaults.json")
         self.profiles_file: str = os.path.join(self.config_dir, "benchmark_profiles.json")
+        self.settings_file: str = os.path.join(self.config_dir, "settings.json")
 
         # Ensure config directory exists
         os.makedirs(self.config_dir, exist_ok=True)
@@ -92,6 +93,10 @@ class ConfigManager:
 
         # Load profiles
         self._profiles: dict[str, BenchmarkProfile] = self._load_profiles()
+
+        # Load generic settings (theme preference per PLAN UX-3; later UX-17
+        # toggles for ceremony/sound/motion/scanlines will live here too)
+        self._settings: dict[str, Any] = self._load_settings()
 
     def _load_defaults(self) -> BenchmarkDefaults:
         """Load default settings from file or use built-in defaults."""
@@ -139,6 +144,44 @@ class ConfigManager:
             print(f"Warning: Unexpected error loading profiles: {e}")
 
         return profiles
+
+    def _load_settings(self) -> dict[str, Any]:
+        """Load generic settings from file or return an empty store."""
+        try:
+            if os.path.exists(self.settings_file):
+                with open(self.settings_file) as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    logger.info("Loaded %d settings from %s",
+                                len(data), self.settings_file)
+                    return data
+                logger.warning("Settings file %s is not a JSON object; ignoring",
+                               self.settings_file)
+        except (OSError, json.JSONDecodeError) as e:
+            logger.warning("Could not load settings file %s: %s",
+                           self.settings_file, e)
+        return {}
+
+    def save_settings(self) -> bool:
+        """Save current settings to configuration file."""
+        try:
+            with open(self.settings_file, "w") as f:
+                json.dump(self._settings, f, indent=2)
+            logger.info("Saved settings to %s", self.settings_file)
+            return True
+        except OSError as e:
+            logger.error("Error saving settings to %s: %s",
+                         self.settings_file, e)
+            return False
+
+    def get_setting(self, key: str, default: Any = None) -> Any:
+        """Get a generic setting value (e.g. 'theme')."""
+        return self._settings.get(key, default)
+
+    def set_setting(self, key: str, value: Any) -> bool:
+        """Set a generic setting value and persist to disk."""
+        self._settings[key] = value
+        return self.save_settings()
 
     def save_defaults(self) -> bool:
         """Save current defaults to configuration file."""

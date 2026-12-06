@@ -2,15 +2,22 @@
 
 import datetime
 import logging
+import os
 from typing import List, Dict
 
+import textual
 from textual.app import App, ComposeResult
 from textual.containers import Container
 from textual.widgets import Static, Button
 
 # Import theme system and layout utilities
-from ui.theme import ColorPalette, SpacingScale
-from ui.layout_utils import LayoutOptimizer, DataTableLayoutManager
+from ui.theme import CLASSIC_THEME_VARIABLES, DEFAULT_THEME_NAME, build_themes
+from ui.layout_utils import DataTableLayoutManager
+
+# Theme resolution policy (PLAN UX-3): WOWFACTOR_THEME env wins over the
+# persisted 'theme' setting, which wins over DEFAULT_THEME_NAME ('arcade').
+THEME_ENV_VAR = "WOWFACTOR_THEME"
+THEME_SETTING_KEY = "theme"
 
 from ui.shared import RETRO_GRADIENT_COLORS, colorize_text_gradient, WowFactorHeader
 from ui.screens.main_menu import MainMenuScreen
@@ -134,12 +141,64 @@ class WowFactorTUI(App):
     
     CSS_PATH = "styles.tcss"  # Load theme stylesheet
     
-    def __init__(self) -> None:
+    def __init__(self, config: "ConfigManager | None" = None) -> None:
         super().__init__()
+        if config is None:
+            from core.config import config_manager as config
+        self.config_manager = config
+        # Register the three WowFactor themes, then activate one
+        # (WOWFACTOR_THEME env > persisted setting > default 'arcade').
+        self._register_wowfactor_themes()
+        self.theme = self._resolve_theme_name()
         self.navigation = NavigationManager()
         # Initialize layout manager for optimized column width calculations
         self.layout_manager = DataTableLayoutManager()
-    
+
+    def _register_wowfactor_themes(self) -> None:
+        """Register the arcade / high-contrast / classic themes (PLAN UX-3)."""
+        for theme in build_themes().values():
+            self.register_theme(theme)
+        if not textual.__version__.startswith("8."):
+            logging.warning(
+                "WowFactor TUI is verified against Textual 8.x (running %s); "
+                "theme rendering may differ.",
+                textual.__version__,
+            )
+
+    def _resolve_theme_name(self) -> str:
+        """Resolve the active theme name.
+
+        Priority: WOWFACTOR_THEME env var > persisted 'theme' setting >
+        DEFAULT_THEME_NAME ('arcade'). Invalid values fall back with a warning.
+        """
+        registered = set(build_themes())
+        env_theme = os.environ.get(THEME_ENV_VAR, "").strip()
+        if env_theme:
+            if env_theme in registered:
+                return env_theme
+            logging.warning(
+                "Ignoring %s=%r (not a WowFactor theme; valid: %s)",
+                THEME_ENV_VAR,
+                env_theme,
+                ", ".join(sorted(registered)),
+            )
+        saved = self.config_manager.get_setting(THEME_SETTING_KEY)
+        if isinstance(saved, str):
+            if saved in registered:
+                return saved
+            logging.warning(
+                "Ignoring persisted theme %r (not a WowFactor theme)", saved
+            )
+        return DEFAULT_THEME_NAME
+
+    def get_theme_variable_defaults(self) -> dict[str, str]:
+        """Classic palette as the fallback pool for every TCSS token.
+
+        Ensures ui/styles.tcss resolves even under themes that omit our
+        custom keys (e.g. built-in Textual themes).
+        """
+        return dict(CLASSIC_THEME_VARIABLES)
+
     def on_mount(self) -> None:
         self.navigation.initialize(self)
         self.push_screen("main_menu")
